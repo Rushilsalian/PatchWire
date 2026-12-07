@@ -2,6 +2,7 @@ node_modules/
 dist/
 coverage/
 .worktrees/
+supabase/.temp/
 *.tsbuildinfo
 .DS_Store
 .env
