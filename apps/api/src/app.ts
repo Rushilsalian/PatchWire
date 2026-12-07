@@ -6,10 +6,12 @@ import type { AuthStore } from "./auth/store.js";
 import type { ApiConfig } from "./config.js";
 import type { Mailer } from "./mail/mailer.js";
 import { createAuthRouter } from "./routes/auth.js";
+import { InMemoryVendorStore, type VendorStore, createVendorsRouter } from "./routes/vendors.js";
 
 export interface AppDependencies {
   readonly config: ApiConfig;
   readonly authStore: AuthStore;
+  readonly vendorStore?: VendorStore | undefined;
   readonly mailer: Mailer;
   readonly otpRateLimiter?: OtpRateLimiter | undefined;
   readonly verifyRateLimiter?: OtpRateLimiter | undefined;
@@ -67,6 +69,14 @@ export function createApp(deps: AppDependencies): Express {
       otpRateLimiter: deps.otpRateLimiter,
       verifyRateLimiter: deps.verifyRateLimiter,
       now: deps.now
+    })
+  );
+
+  app.use(
+    "/v1",
+    createVendorsRouter({
+      vendorStore: deps.vendorStore ?? new InMemoryVendorStore(),
+      authMiddleware
     })
   );
 
