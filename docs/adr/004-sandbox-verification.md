@@ -2,7 +2,7 @@
 
 ## Status
 
-**Proposed** — awaiting human approval (resolves PRD Gap #1 in [docs/prd-gaps.md](../prd-gaps.md); gates Phase 3/4 sandbox implementation).
+**Accepted** (2026-12-07 — two-step sandbox verification design approved; resolves PRD Gap #1 in [docs/prd-gaps.md](../prd-gaps.md)).
 
 ## Context & Need
 

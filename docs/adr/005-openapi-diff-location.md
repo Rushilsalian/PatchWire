@@ -1,6 +1,6 @@
 # ADR-005: OpenAPI Semantic Diff Execution Location
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-07)
 - **Date:** 2026-12-07
 - **Owner:** Architect (Phase 0)
 

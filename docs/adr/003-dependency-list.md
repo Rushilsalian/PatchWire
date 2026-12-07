@@ -1,6 +1,6 @@
 # ADR-003: Additional Dependencies Beyond the Pre-Approved Stack
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-07)
 - **Date:** 2026-12-07
 - **Owner:** Architect (Phase 0)
 

@@ -1,6 +1,6 @@
 # ADR-001: MVP Target Vendor API
 
-- **Status:** Proposed (awaiting human approval in `docs/open-questions.md`)
+- **Status:** Accepted (2026-12-07 — Stripe approved as MVP vendor; both `stripe/openapi` and `stripe-node` are open-source under the MIT License and free to poll/test)
 - **Date:** 2026-12-07
 - **Owner:** Architect (Phase 0)
 
@@ -63,6 +63,6 @@ Low-to-moderate if decoupled properly:
 - `noesis_patchwire_vendors` and `noesis_patchwire_spec_snapshots` are already vendor-agnostic tables (`spec_url`, `changelog_url`, `spec_format`).
 - Switching from Stripe to Twilio (or adding Twilio second) only requires seeding a new vendor row, implementing a multi-spec fetcher adapter if specs are split across files, and adding SDK call-site matching patterns in `apps/worker` (`ts-morph`) without altering core DB schema, tenancy, or queue architecture.
 
-## Open Decision
+## Decision
 
-Final vendor selection is **not** locked by this ADR. A human must approve Stripe (or choose Twilio) in `docs/open-questions.md` before Phase 1 seed data and Phase 2 Spec Watcher implementation begin.
+**Stripe** is accepted as the MVP target vendor (`github.com/stripe/openapi` and `stripe` on npm are both open-source MIT-licensed and free to fetch/test without a paid account). See `docs/open-questions.md`.

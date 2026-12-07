@@ -2,7 +2,7 @@
 
 ## Status
 
-**Proposed** — awaiting human approval (gates Phase 3 worker deployment; tracked in [docs/open-questions.md](../open-questions.md)).
+**Accepted** (2026-12-07 — **Fly.io (Fly Machines)** approved as the worker host; tracked in [docs/open-questions.md](../open-questions.md)).
 
 ## Context & Need
 
