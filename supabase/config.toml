@@ -1,0 +1,30 @@
+# Local Supabase configuration for Patchwire
+# Auth is explicitly disabled per PRD/GEMINI.md (custom email-OTP auth in Express API).
+
+project_id = "patchwire"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+shadow_port = 54320
+major_version = 15
+
+[studio]
+enabled = true
+port = 54323
+
+[auth]
+enabled = false
+
+[storage]
+enabled = true
+
+[edge_runtime]
+enabled = true
+policy = "permissive"
