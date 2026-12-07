@@ -1,12 +1,13 @@
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
-import type { AuthVerifyResult, OtpRequestResult } from "@patchwire/shared";
+import type { AuthVerifyResult, OtpRequestResult, SessionClaims } from "@patchwire/shared";
 import type { ApiConfig } from "../config.js";
 import type { Mailer } from "../mail/mailer.js";
 import { renderOtpLoginEmail } from "../mail/templates/otp-login.js";
-import { signAccessToken } from "../auth/jwt.js";
-import { type AuthMiddleware, type AuthenticatedRequest } from "../auth/middleware.js";
+import { signAccessToken, verifyAccessToken } from "../auth/jwt.js";
+import { extractAccessToken, type AuthMiddleware } from "../auth/middleware.js";
 import {
+  InMemoryOtpRateLimiter,
   OTP_MAX_ATTEMPTS,
   OTP_RATE_LIMIT_EMAIL_PER_HOUR,
   OTP_RATE_LIMIT_IP_PER_HOUR,
@@ -15,8 +16,7 @@ import {
   type OtpRateLimiter,
   generateOtpCode,
   hashOtpCode,
-  normalizeEmail,
-  verifyOtpHash
+  normalizeEmail
 } from "../auth/otp.js";
 import {
   REFRESH_COOKIE_NAME,
@@ -30,7 +30,9 @@ import {
 } from "../auth/session.js";
 import type { AuthStore } from "../auth/store.js";
 
-const DUMMY_OTP_HASH = "0".repeat(64);
+const OTP_VERIFY_LIMIT_EMAIL_PER_HOUR = 10;
+const OTP_VERIFY_LIMIT_IP_PER_HOUR = 30;
+
 const GENERIC_OTP_REQUEST_MESSAGE =
   "If that email can sign in, a login code has been sent.";
 
@@ -49,6 +51,7 @@ export interface AuthRouterDeps {
   readonly mailer: Mailer;
   readonly authMiddleware: AuthMiddleware;
   readonly otpRateLimiter?: OtpRateLimiter | undefined;
+  readonly verifyRateLimiter?: OtpRateLimiter | undefined;
   readonly now?: (() => Date) | undefined;
 }
 
@@ -60,33 +63,6 @@ function extractClientIp(req: Request): string | null {
   return ip.trim();
 }
 
-function createStoreBackedOtpRateLimiter(authStore: AuthStore): OtpRateLimiter {
-  return {
-    async checkAndConsume(normalizedEmail: string, ip: string | null) {
-      const counts = await authStore.countRecentOtps(
-        normalizedEmail,
-        ip,
-        OTP_RATE_WINDOW_SECONDS
-      );
-      if (counts.emailCount >= OTP_RATE_LIMIT_EMAIL_PER_HOUR) {
-        return {
-          allowed: false,
-          reason: "email_limit",
-          retryAfterSeconds: OTP_RATE_WINDOW_SECONDS
-        };
-      }
-      if (ip !== null && counts.ipCount >= OTP_RATE_LIMIT_IP_PER_HOUR) {
-        return {
-          allowed: false,
-          reason: "ip_limit",
-          retryAfterSeconds: OTP_RATE_WINDOW_SECONDS
-        };
-      }
-      return { allowed: true };
-    }
-  };
-}
-
 /**
  * Creates the `/auth` Express router implementing passwordless email-OTP login,
  * EdDSA + rotating refresh token sessions, CSRF protection, and family revocation.
@@ -94,8 +70,19 @@ function createStoreBackedOtpRateLimiter(authStore: AuthStore): OtpRateLimiter {
 export function createAuthRouter(deps: AuthRouterDeps): Router {
   const router = Router();
   const now = deps.now ?? (() => new Date());
-  const rateLimiter =
-    deps.otpRateLimiter ?? createStoreBackedOtpRateLimiter(deps.authStore);
+  const verifyRateLimiter =
+    deps.verifyRateLimiter ??
+    new InMemoryOtpRateLimiter({
+      maxPerEmail: OTP_VERIFY_LIMIT_EMAIL_PER_HOUR,
+      maxPerIp: OTP_VERIFY_LIMIT_IP_PER_HOUR,
+      windowMs: OTP_RATE_WINDOW_SECONDS * 1000,
+      now: () => now().getTime()
+    });
+
+  router.use((_req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
 
   router.post("/otp/request", async (req: Request, res: Response): Promise<void> => {
     const parsed = otpRequestBodySchema.safeParse(req.body);
@@ -106,29 +93,57 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
 
     const email = normalizeEmail(parsed.data.email);
     const clientIp = extractClientIp(req);
-
-    const rateDecision = await rateLimiter.checkAndConsume(email, clientIp);
-    if (!rateDecision.allowed) {
-      if (rateDecision.retryAfterSeconds !== undefined) {
-        res.setHeader("Retry-After", String(rateDecision.retryAfterSeconds));
-      }
-      res.status(429).json({ error: "Too many login code requests. Try again later." });
-      return;
-    }
-
+    const currentNow = now();
     const code = generateOtpCode();
     const codeHash = hashOtpCode(email, code, deps.config.otpPepper);
-    const expiresAt = new Date(now().getTime() + OTP_TTL_SECONDS * 1000);
+    const expiresAt = new Date(currentNow.getTime() + OTP_TTL_SECONDS * 1000);
 
-    const { otpId } = await deps.authStore.createOtp({
-      email,
-      codeHash,
-      ip: clientIp,
-      expiresAt
-    });
+    let otpId: string;
+
+    if (deps.otpRateLimiter) {
+      const rateDecision = await deps.otpRateLimiter.checkAndConsume(email, clientIp);
+      if (!rateDecision.allowed) {
+        if (rateDecision.retryAfterSeconds !== undefined) {
+          res.setHeader("Retry-After", String(rateDecision.retryAfterSeconds));
+        }
+        res.status(429).json({ error: "Too many login code requests. Try again later." });
+        return;
+      }
+      const created = await deps.authStore.createOtp({
+        email,
+        codeHash,
+        ip: clientIp,
+        expiresAt
+      });
+      otpId = created.otpId;
+      await deps.authStore.recordAudit({
+        orgId: null,
+        actorUserId: null,
+        action: "auth.otp.sent",
+        targetType: "auth_otp",
+        targetId: otpId,
+        meta: clientIp ? { ip: clientIp } : {}
+      });
+    } else {
+      const since = new Date(currentNow.getTime() - OTP_RATE_WINDOW_SECONDS * 1000);
+      const atomicDecision = await deps.authStore.requestOtpAtomic({
+        email,
+        codeHash,
+        ip: clientIp,
+        since,
+        expiresAt,
+        emailLimit: OTP_RATE_LIMIT_EMAIL_PER_HOUR,
+        ipLimit: OTP_RATE_LIMIT_IP_PER_HOUR
+      });
+      if (!atomicDecision.allowed) {
+        res.setHeader("Retry-After", String(atomicDecision.retryAfterSeconds));
+        res.status(429).json({ error: "Too many login code requests. Try again later." });
+        return;
+      }
+      otpId = atomicDecision.otpId;
+    }
 
     const emailContent = renderOtpLoginEmail({ code, expiresInMinutes: 10 });
-    let deliveryStatus: "sent" | "failed" = "sent";
     try {
       await deps.mailer.sendMail({
         to: email,
@@ -137,17 +152,8 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         html: emailContent.html
       });
     } catch {
-      deliveryStatus = "failed";
+      await deps.authStore.markOtpDeliveryFailed(otpId, clientIp);
     }
-
-    await deps.authStore.recordAudit({
-      orgId: null,
-      actorUserId: null,
-      action: "auth.otp.sent",
-      targetType: "auth_otp",
-      targetId: otpId,
-      meta: { deliveryStatus }
-    });
 
     const responseBody: OtpRequestResult = {
       ok: true,
@@ -166,71 +172,35 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
 
     const email = normalizeEmail(parsed.data.email);
     const code = parsed.data.code;
-    const otp = await deps.authStore.getLatestOtp(email);
+    const clientIp = extractClientIp(req);
 
-    if (
-      !otp ||
-      otp.consumedAt !== null ||
-      otp.expiresAt.getTime() <= now().getTime() ||
-      otp.attempts >= OTP_MAX_ATTEMPTS
-    ) {
-      verifyOtpHash(email, code, DUMMY_OTP_HASH, deps.config.otpPepper);
-      await deps.authStore.recordAudit({
-        orgId: null,
-        actorUserId: null,
-        action: "auth.otp.failed",
-        targetType: "auth_otp",
-        targetId: otp?.id ?? null,
-        meta: {
-          reason:
-            otp && otp.attempts >= OTP_MAX_ATTEMPTS
-              ? "max_attempts"
-              : "not_found_or_expired"
-        }
-      });
-      res.status(401).json({ error: "Invalid or expired login code" });
+    const verifyRateDecision = await verifyRateLimiter.checkAndConsume(email, clientIp);
+    if (!verifyRateDecision.allowed) {
+      if (verifyRateDecision.retryAfterSeconds !== undefined) {
+        res.setHeader("Retry-After", String(verifyRateDecision.retryAfterSeconds));
+      }
+      res.status(429).json({ error: "Too many verification attempts. Try again later." });
       return;
     }
 
-    const matches = verifyOtpHash(email, code, otp.codeHash, deps.config.otpPepper);
-    if (!matches) {
-      await deps.authStore.incrementOtpAttempts(otp.id);
-      await deps.authStore.recordAudit({
-        orgId: null,
-        actorUserId: null,
-        action: "auth.otp.failed",
-        targetType: "auth_otp",
-        targetId: otp.id,
-        meta: { reason: "invalid_code" }
-      });
-      res.status(401).json({ error: "Invalid or expired login code" });
-      return;
-    }
-
+    const codeHash = hashOtpCode(email, code, deps.config.otpPepper);
     const refreshToken = generateRefreshToken();
     const refreshHash = hashRefreshToken(refreshToken);
-    const refreshExpiresAt = new Date(now().getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000);
-    const clientIp = extractClientIp(req);
+    const currentNow = now();
+    const refreshExpiresAt = new Date(currentNow.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000);
     const userAgent = req.get("user-agent") ?? null;
 
-    const loginResult = await deps.authStore.consumeOtpAndLogin({
-      otpId: otp.id,
+    const loginResult = await deps.authStore.verifyOtpAndLoginAtomic({
       email,
+      codeHash,
       refreshHash,
-      refreshExpiresAt,
       userAgent,
-      ip: clientIp
+      ip: clientIp,
+      refreshExpiresAt,
+      maxAttempts: OTP_MAX_ATTEMPTS
     });
 
     if (!loginResult) {
-      await deps.authStore.recordAudit({
-        orgId: null,
-        actorUserId: null,
-        action: "auth.otp.failed",
-        targetType: "auth_otp",
-        targetId: otp.id,
-        meta: { reason: "consume_rejected" }
-      });
       res.status(401).json({ error: "Invalid or expired login code" });
       return;
     }
@@ -243,20 +213,11 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         sid: loginResult.sessionId
       },
       deps.config.jwtPrivateKey,
-      { now: now() }
+      { now: currentNow }
     );
     const csrfToken = generateCsrfToken();
 
     setAuthCookies(res, { accessToken, refreshToken, csrfToken });
-
-    await deps.authStore.recordAudit({
-      orgId: loginResult.org.id,
-      actorUserId: loginResult.user.id,
-      action: "auth.otp.verified",
-      targetType: "session",
-      targetId: loginResult.sessionId,
-      meta: {}
-    });
 
     const responseBody: AuthVerifyResult = {
       user: loginResult.user,
@@ -282,7 +243,8 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
       const refreshHash = hashRefreshToken(refreshToken);
       const newRefreshToken = generateRefreshToken();
       const newRefreshHash = hashRefreshToken(newRefreshToken);
-      const newExpiresAt = new Date(now().getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000);
+      const currentNow = now();
+      const newExpiresAt = new Date(currentNow.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000);
       const clientIp = extractClientIp(req);
       const userAgent = req.get("user-agent") ?? null;
 
@@ -322,7 +284,7 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
           sid: rotation.sessionId
         },
         deps.config.jwtPrivateKey,
-        { now: now() }
+        { now: currentNow }
       );
       const csrfToken = generateCsrfToken();
 
@@ -351,32 +313,60 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
 
   router.post(
     "/logout",
-    deps.authMiddleware.requireAuth,
     deps.authMiddleware.requireCsrf,
     async (req: Request, res: Response): Promise<void> => {
-      const auth = (req as AuthenticatedRequest).auth;
-      if (!auth) {
-        res.status(401).json({ error: "Authentication required" });
-        return;
+      const accessToken = extractAccessToken(req);
+      if (accessToken) {
+        let claims: SessionClaims | null = null;
+        try {
+          claims = await verifyAccessToken(accessToken, deps.config.jwtPublicKey, {
+            currentDate: now()
+          });
+        } catch {
+          claims = null;
+        }
+
+        if (claims) {
+          const active = deps.authStore.getActiveSessionRole
+            ? (await deps.authStore.getActiveSessionRole(claims.sid, claims.sub, claims.org)).active
+            : await deps.authStore.isSessionActive(claims.sid, claims.sub, claims.org);
+
+          if (active) {
+            await deps.authStore.revokeSessionFamily(
+              claims.sid,
+              claims.sub,
+              claims.org
+            );
+            await deps.authStore.recordAudit({
+              orgId: claims.org,
+              actorUserId: claims.sub,
+              action: "auth.session.logged_out",
+              targetType: "session",
+              targetId: claims.sid,
+              meta: {}
+            });
+            clearAuthCookies(res);
+            res.status(200).json({ ok: true });
+            return;
+          }
+        }
       }
 
-      await deps.authStore.revokeSessionFamily(
-        auth.claims.sid,
-        auth.claims.sub,
-        auth.claims.org
-      );
-
-      await deps.authStore.recordAudit({
-        orgId: auth.claims.org,
-        actorUserId: auth.claims.sub,
-        action: "auth.session.logged_out",
-        targetType: "session",
-        targetId: auth.claims.sid,
-        meta: {}
-      });
+      const cookies = parseCookies(req.headers.cookie);
+      const refreshToken = cookies[REFRESH_COOKIE_NAME];
+      if (refreshToken && refreshToken.length > 0) {
+        const revoked = await deps.authStore.revokeSessionByRefreshHash(
+          hashRefreshToken(refreshToken)
+        );
+        if (revoked) {
+          clearAuthCookies(res);
+          res.status(200).json({ ok: true });
+          return;
+        }
+      }
 
       clearAuthCookies(res);
-      res.status(200).json({ ok: true });
+      res.status(401).json({ error: "Authentication required" });
     }
   );
 

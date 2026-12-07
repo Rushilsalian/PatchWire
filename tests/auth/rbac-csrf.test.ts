@@ -37,21 +37,36 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
 
   async function mintAccessJwt(
     role: OrgRole,
-    overrides: Partial<{ sid: string; expOffsetSec: number }> = {}
+    overrides: Partial<{
+      sid: string;
+      sub: string;
+      org: string;
+      iss: string | null;
+      aud: string | null;
+      expOffsetSec: number;
+    }> = {}
   ): Promise<string> {
     const nowSec = Math.floor(Date.now() / 1000);
     const sid = overrides.sid ?? randomUUID();
     const exp = nowSec + (overrides.expOffsetSec ?? 900);
-    return new SignJWT({
-      org: randomUUID(),
+    const builder = new SignJWT({
+      org: overrides.org ?? randomUUID(),
       role,
       sid
     })
       .setProtectedHeader({ alg: "EdDSA", typ: "JWT" })
-      .setSubject(randomUUID())
+      .setSubject(overrides.sub ?? randomUUID())
       .setIssuedAt(nowSec)
-      .setExpirationTime(exp)
-      .sign(privateKey);
+      .setExpirationTime(exp);
+
+    if (overrides.iss !== null) {
+      builder.setIssuer(overrides.iss ?? "patchwire");
+    }
+    if (overrides.aud !== null) {
+      builder.setAudience(overrides.aud ?? "patchwire-api");
+    }
+
+    return builder.sign(privateKey);
   }
 
   beforeAll(async () => {
@@ -262,6 +277,45 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
         }
       });
       expect(res.status).toBe(401);
+    });
+
+    it("rejects JWTs with missing or wrong iss/aud claims (SEC-P1-09)", async () => {
+      const badIssuerAudTokens = await Promise.all([
+        mintAccessJwt("owner", { iss: null }),
+        mintAccessJwt("owner", { aud: null }),
+        mintAccessJwt("owner", { iss: "evil-issuer" }),
+        mintAccessJwt("owner", { aud: "other-api" })
+      ]);
+
+      for (const badToken of badIssuerAudTokens) {
+        await expect(verifyAccessToken(badToken, publicKeyPem)).rejects.toThrow();
+
+        const res = await fetch(`${baseUrl}/rbac/viewer`, {
+          headers: {
+            authorization: `Bearer ${badToken}`
+          }
+        });
+        expect(res.status).toBe(401);
+      }
+    });
+
+    it("rejects JWTs with non-UUID sub, org, or sid claims (SEC-P1-09)", async () => {
+      const nonUuidTokens = await Promise.all([
+        mintAccessJwt("owner", { sub: "not-a-uuid" }),
+        mintAccessJwt("owner", { org: "not-a-uuid" }),
+        mintAccessJwt("owner", { sid: "not-a-uuid" })
+      ]);
+
+      for (const badToken of nonUuidTokens) {
+        await expect(verifyAccessToken(badToken, publicKeyPem)).rejects.toThrow();
+
+        const res = await fetch(`${baseUrl}/rbac/viewer`, {
+          headers: {
+            cookie: `pw_access=${badToken}`
+          }
+        });
+        expect(res.status).toBe(401);
+      }
     });
   });
 });

@@ -1,6 +1,14 @@
 -- Patchwire Deterministic Development & Isolation-Test Seed Data
 -- Idempotent (ON CONFLICT DO NOTHING) for safe repeated execution.
 
+-- ---------------------------------------------------------------------------
+-- Local-Dev-Only Runtime Role Credentials (SEC-P1-03)
+-- Migration 004 sets runtime roles to NOLOGIN with PASSWORD NULL.
+-- Do NOT execute seed.sql in staging or production; provision vault secrets instead.
+-- ---------------------------------------------------------------------------
+alter role noesis_app with login password 'noesis_app_dev';
+alter role noesis_worker with login password 'noesis_worker_dev';
+
 -- Orgs: Org A and Org B
 insert into public.noesis_patchwire_orgs (id, name, slug, plan)
 values

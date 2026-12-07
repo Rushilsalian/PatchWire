@@ -22,7 +22,9 @@ export interface AuthenticatedRequest extends Request {
 
 export interface AuthMiddlewareDeps {
   readonly publicKeyPem: string | CryptoKey;
-  readonly authStore: Pick<AuthStore, "isSessionActive">;
+  readonly authStore: Pick<AuthStore, "isSessionActive"> &
+    Partial<Pick<AuthStore, "getActiveSessionRole">>;
+  readonly now?: (() => Date) | undefined;
 }
 
 export interface AuthMiddleware {
@@ -33,7 +35,7 @@ export interface AuthMiddleware {
 
 const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
-function extractAccessToken(req: Request): string | null {
+export function extractAccessToken(req: Request): string | null {
   const authHeader = req.get("authorization");
   if (authHeader) {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
@@ -48,7 +50,7 @@ function extractAccessToken(req: Request): string | null {
 }
 
 /**
- * Builds Express middleware for EdDSA JWT + active-session authentication,
+ * Builds Express middleware for EdDSA JWT + live active-session/role authentication,
  * double-submit CSRF validation, and org-role authorization.
  */
 export function createAuthMiddleware(deps: AuthMiddlewareDeps): AuthMiddleware {
@@ -65,28 +67,48 @@ export function createAuthMiddleware(deps: AuthMiddlewareDeps): AuthMiddleware {
 
     let claims: SessionClaims;
     try {
-      claims = await verifyAccessToken(token, deps.publicKeyPem);
+      claims = await verifyAccessToken(
+        token,
+        deps.publicKeyPem,
+        deps.now ? { currentDate: deps.now() } : {}
+      );
     } catch {
       res.status(401).json({ error: "Invalid or expired access token" });
       return;
     }
 
+    let liveRole: OrgRole | undefined;
     try {
-      const active = await deps.authStore.isSessionActive(claims.sid, claims.sub, claims.org);
-      if (!active) {
-        res.status(401).json({ error: "Session is expired or revoked" });
-        return;
+      if (deps.authStore.getActiveSessionRole) {
+        const sessionState = await deps.authStore.getActiveSessionRole(
+          claims.sid,
+          claims.sub,
+          claims.org
+        );
+        if (!sessionState.active) {
+          res.status(401).json({ error: "Session is expired or revoked" });
+          return;
+        }
+        liveRole = sessionState.role;
+      } else {
+        const active = await deps.authStore.isSessionActive(claims.sid, claims.sub, claims.org);
+        if (!active) {
+          res.status(401).json({ error: "Session is expired or revoked" });
+          return;
+        }
       }
     } catch (err) {
       next(err);
       return;
     }
 
+    const effectiveClaims: SessionClaims = liveRole ? { ...claims, role: liveRole } : claims;
+
     (req as AuthenticatedRequest).auth = {
-      claims,
+      claims: effectiveClaims,
       context: {
-        userId: claims.sub,
-        orgId: claims.org
+        userId: effectiveClaims.sub,
+        orgId: effectiveClaims.org
       }
     };
     next();

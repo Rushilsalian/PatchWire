@@ -12,6 +12,7 @@ export interface AppDependencies {
   readonly authStore: AuthStore;
   readonly mailer: Mailer;
   readonly otpRateLimiter?: OtpRateLimiter | undefined;
+  readonly verifyRateLimiter?: OtpRateLimiter | undefined;
   readonly now?: (() => Date) | undefined;
 }
 
@@ -21,8 +22,12 @@ export interface AppDependencies {
 export function createApp(deps: AppDependencies): Express {
   const app = express();
   app.disable("x-powered-by");
+  app.set("trust proxy", deps.config.trustProxy ?? false);
 
   app.use((req: Request, res: Response, next: NextFunction): void => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+
     const origin = req.get("origin");
     if (origin === deps.config.webOrigin) {
       res.setHeader("Access-Control-Allow-Origin", deps.config.webOrigin);
@@ -48,7 +53,8 @@ export function createApp(deps: AppDependencies): Express {
 
   const authMiddleware = createAuthMiddleware({
     publicKeyPem: deps.config.jwtPublicKey,
-    authStore: deps.authStore
+    authStore: deps.authStore,
+    now: deps.now
   });
 
   app.use(
@@ -59,6 +65,7 @@ export function createApp(deps: AppDependencies): Express {
       mailer: deps.mailer,
       authMiddleware,
       otpRateLimiter: deps.otpRateLimiter,
+      verifyRateLimiter: deps.verifyRateLimiter,
       now: deps.now
     })
   );

@@ -6,11 +6,11 @@ This document defines Row-Level Security (RLS), role privileges, and `SECURITY D
 
 - **RLS Enabled + Forced:** Every `public.noesis_patchwire_*` table has `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
 - **No PostgREST / Supabase Auth:** `PUBLIC`, `anon`, and `authenticated` have **zero** privileges on schema `public`, tables, sequences, and functions (both existing and default privileges).
-- **Runtime Roles (No `BYPASSRLS`, No `SUPERUSER`):**
-  - `noesis_app`: Express API connection role (`LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`). Every request executes inside a transaction setting `set_config('app.user_id', ..., true)` and `set_config('app.org_id', ..., true)`.
-  - `noesis_worker`: Background worker connection role (`LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`). Scopes tenant queries explicitly via `app.org_id` and records audit rows for cross-org jobs. Also holds `USAGE` on `pgmq` and `EXECUTE`/table privileges on `pgmq` queues.
+- **Runtime Roles (No `BYPASSRLS`, No `SUPERUSER`, Hardened Credentials):**
+  - `noesis_app`: Express API connection role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`). Migration `004` removes any default password and sets `NOLOGIN`/`PASSWORD NULL` (`SEC-P1-03`); local dev restores `LOGIN` credentials in `supabase/seed.sql`, while staging/production provision vault-managed credentials out-of-band. Every request executes inside a transaction setting `set_config('app.user_id', ..., true)` and `set_config('app.org_id', ..., true)`.
+  - `noesis_worker`: Background worker connection role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`), similarly hardened to `NOLOGIN`/`PASSWORD NULL` in migration `004`. Scopes tenant queries explicitly via `app.org_id` and records audit rows for cross-org jobs. Also holds `USAGE` on `pgmq` and `EXECUTE`/table privileges on `pgmq` queues.
 - **Fail-Closed Context:** Missing or empty `app.org_id` / `app.user_id` evaluates `nullif(current_setting(..., true), '')::uuid` to `NULL`. Equality against `NULL` yields `NULL` (falsy in RLS), returning zero rows and rejecting writes.
-- **Explicit `WITH CHECK`:** Every `INSERT` and `UPDATE` policy carries an explicit `WITH CHECK` expression so cross-tenant writes or re-parenting `org_id` are rejected.
+- **Explicit `WITH CHECK` & Composite Tenant FKs (`SEC-P1-08`):** Every `INSERT` and `UPDATE` policy carries an explicit `WITH CHECK` expression, and tenant child tables (`repos`, `scans`, `fix_runs`, `pull_requests`) enforce composite `(org_id, parent_id)` foreign keys referencing parent `UNIQUE (org_id, id)` constraints (`installations`, `repos`, `scans`, `fix_runs`) so cross-org parent UUIDs are rejected by Postgres itself.
 
 ---
 
@@ -45,18 +45,23 @@ Shorthand used below:
 
 Pre-authentication flows (`POST /auth/otp/request`, `POST /auth/otp/verify`, `POST /auth/refresh`) run before an authenticated `app.user_id` / `app.org_id` context exists, and must access `noesis_patchwire_auth_otps` or mint rows in `users`, `orgs`, `memberships`, `sessions`, and `audit_log` without granting `noesis_app` broad cross-tenant read/write privileges.
 
-All 8 RPCs follow strict `SECURITY DEFINER` hardening:
+All `noesis_patchwire_auth_*` RPCs follow strict `SECURITY DEFINER` hardening:
 - Owned by `postgres`.
 - Fixed `SET search_path = public, extensions, pg_temp` to block search-path hijacking.
 - `EXECUTE` revoked from `PUBLIC`, `anon`, and `authenticated`, and granted **only** to `noesis_app`.
 
 | Function | Purpose & Security Boundary |
 | --- | --- |
-| `noesis_patchwire_auth_count_recent_otps(p_email, p_ip, p_since)` | Returns only integer `(email_count, ip_count)` aggregates for rate limiting without exposing OTP hashes or rows. |
-| `noesis_patchwire_auth_create_otp(p_email, p_code_hash, p_ip, p_expires_at)` | Inserts a single login OTP hash and writes `auth.otp.sent` to `audit_log`. |
-| `noesis_patchwire_auth_get_latest_otp(p_email)` | Returns only the latest OTP verification fields `(id, code_hash, attempts, expires_at, consumed_at)` for constant-time HMAC verification in Node. |
-| `noesis_patchwire_auth_increment_otp_attempts(p_otp_id)` | Atomically increments `attempts` on failed verification and writes `auth.otp.failed` to `audit_log`. |
-| `noesis_patchwire_auth_consume_otp_and_login(p_otp_id, p_email, p_refresh_hash, p_user_agent, p_ip, p_session_expires_at)` | Atomically consumes an unexpired, unconsumed OTP with `attempts < 5`, upserts the user, checks `status = 'active'`, provisions a default org + `'owner'` membership on first login, creates a new session family, and logs `auth.otp.verified`. |
-| `noesis_patchwire_auth_rotate_session(p_refresh_hash, p_new_refresh_hash, p_user_agent, p_ip, p_new_expires_at)` | Locks the session row `FOR UPDATE`. If already revoked, revokes the entire `family_id`, logs `auth.session.reuse_detected`, and returns `'reused'`. Rejects expired/disabled sessions; otherwise revokes the old row, inserts the rotated successor, logs `auth.session.refreshed`, and returns `'ok'`. |
+| `noesis_patchwire_auth_request_otp(p_email, p_code_hash, p_ip, p_since, p_expires_at, p_email_limit, p_ip_limit)` | (`SEC-P1-02`) Acquires transaction-scoped advisory locks on normalized email and IP, enforces atomic per-email and per-IP rate limits with accurate `retry_after_seconds`, supersedes prior unconsumed OTPs, inserts the new OTP hash, and writes `auth.otp.sent` to `audit_log`. |
+| `noesis_patchwire_auth_verify_otp_and_login(p_email, p_code_hash, p_refresh_hash, p_user_agent, p_ip, p_session_expires_at, p_max_attempts)` | (`SEC-P1-01`, `SEC-P1-06`, `SEC-P1-07`) Acquires an email advisory lock and `FOR UPDATE` row lock on the single latest OTP, enforces expiry and `attempts < p_max_attempts`, compares `code_hash` via constant-time byte-by-byte XOR, increments `attempts` or consumes OTP + upserts active user + provisions initial org/owner membership + creates session family in one atomic transaction, and logs all failure/success reasons (`auth.otp.failed`, `auth.otp.verified`) uniformly. |
+| `noesis_patchwire_auth_mark_otp_delivery_failed(p_otp_id, p_ip)` | (`SEC-P1-06`) Marks an undelivered OTP consumed so it cannot be redeemed and logs `auth.otp.delivery_failed` to `audit_log`. |
+| `noesis_patchwire_auth_count_recent_otps(p_email, p_ip, p_since)` | Legacy read-only helper returning integer `(email_count, ip_count)` aggregates without exposing OTP hashes or rows. |
+| `noesis_patchwire_auth_create_otp(p_email, p_code_hash, p_ip, p_expires_at)` | Legacy helper inserting a single login OTP hash and writing `auth.otp.sent` to `audit_log` (superseded by `request_otp`). |
+| `noesis_patchwire_auth_get_latest_otp(p_email)` | Legacy helper returning only the latest OTP verification fields `(id, code_hash, attempts, expires_at, consumed_at)` (superseded by `verify_otp_and_login`). |
+| `noesis_patchwire_auth_increment_otp_attempts(p_otp_id)` | Legacy helper incrementing `attempts` and writing `auth.otp.failed` (superseded by `verify_otp_and_login`). |
+| `noesis_patchwire_auth_consume_otp_and_login(p_otp_id, p_email, p_refresh_hash, p_user_agent, p_ip, p_session_expires_at)` | Legacy helper atomically consuming an OTP and minting a session (superseded by `verify_otp_and_login`). |
+| `noesis_patchwire_auth_rotate_session(p_refresh_hash, p_new_refresh_hash, p_user_agent, p_ip, p_new_expires_at)` | Locks the session row `FOR UPDATE`. If already revoked, revokes the entire `family_id`, logs `auth.session.reuse_detected`, and returns `'reused'`. Rejects expired/disabled/removed-membership sessions; otherwise revokes the old row, inserts the rotated successor, logs `auth.session.refreshed`, and returns `'ok'`. |
 | `noesis_patchwire_auth_revoke_family(p_session_id, p_user_id, p_org_id)` | Revokes all active sessions in the caller's `family_id` (matching `(p_user_id, p_org_id)`) and logs `auth.session.logged_out`. |
-| `noesis_patchwire_auth_check_session(p_session_id, p_user_id, p_org_id)` | Returns `true` iff the JWT's `sid` exists, matches `(p_user_id, p_org_id)`, has `revoked_at IS NULL`, and is unexpired. |
+| `noesis_patchwire_auth_revoke_by_refresh_hash(p_refresh_hash)` | (`SEC-P1-05`) Locates a session by `refresh_hash` (supporting logout even after the 15-minute access JWT expires), revokes all active rows in its `family_id`, and logs `auth.session.logged_out`. |
+| `noesis_patchwire_auth_check_session(p_session_id, p_user_id, p_org_id)` | (`SEC-P1-04`) Returns `true` iff the JWT's `sid` exists, matches `(p_user_id, p_org_id)`, is unrevoked and unexpired, the user has `status = 'active'`, and an active membership row exists for `(org_id, user_id)`. |
+| `noesis_patchwire_auth_get_active_session(p_session_id, p_user_id, p_org_id)` | (`SEC-P1-04`) Returns `(active, role)` using live `users.status = 'active'` and `memberships.role` so role downgrades, membership removals, and user deactivation take effect immediately on the next request. |

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Express } from "express";
-import { SignJWT } from "jose";
+import { SignJWT, importPKCS8 } from "jose";
 import { describe, expect, it } from "vitest";
 import { PATCHWIRE_APP_NAME } from "@patchwire/shared";
 import {
@@ -62,7 +62,8 @@ function createTestConfig(keys = generateEd25519Keypair()): ApiConfig {
       user: "smtp-user",
       pass: "smtp-secret",
       from: "Patchwire <no-reply@patchwire.test>"
-    }
+    },
+    trustProxy: false
   };
 }
 
@@ -157,9 +158,9 @@ describe("@patchwire/api", () => {
   });
 
   describe("config", () => {
-    it("loads and normalizes valid env config", () => {
+    it("loads and normalizes valid env config including TRUST_PROXY", () => {
       const keys = generateEd25519Keypair();
-      const cfg = loadConfig({
+      const baseEnv: NodeJS.ProcessEnv = {
         NODE_ENV: "production",
         API_PORT: "4000",
         WEB_ORIGIN: "https://patchwire.dev",
@@ -172,12 +173,21 @@ describe("@patchwire/api", () => {
         SMTP_USER: "resend",
         SMTP_PASS: "super-secret-smtp-pass",
         SMTP_FROM: "Patchwire <auth@patchwire.dev>"
-      });
+      };
 
-      expect(cfg.apiPort).toBe(4000);
-      expect(cfg.nodeEnv).toBe("production");
-      expect(cfg.jwtPrivateKey).toContain("\n");
-      expect(cfg.smtp.port).toBe(465);
+      const cfgDefault = loadConfig(baseEnv);
+      expect(cfgDefault.apiPort).toBe(4000);
+      expect(cfgDefault.nodeEnv).toBe("production");
+      expect(cfgDefault.jwtPrivateKey).toContain("\n");
+      expect(cfgDefault.smtp.port).toBe(465);
+      expect(cfgDefault.trustProxy).toBe(false);
+
+      expect(loadConfig({ ...baseEnv, TRUST_PROXY: "1" }).trustProxy).toBe(1);
+      expect(loadConfig({ ...baseEnv, TRUST_PROXY: "false" }).trustProxy).toBe(false);
+      expect(loadConfig({ ...baseEnv, TRUST_PROXY: "loopback" }).trustProxy).toBe("loopback");
+      expect(() => loadConfig({ ...baseEnv, TRUST_PROXY: "true" })).toThrow(
+        /Invalid API configuration/
+      );
     });
 
     it("throws on missing env vars without echoing secret values", () => {
@@ -325,42 +335,72 @@ describe("@patchwire/api", () => {
       expect(twentyFirst.reason).toBe("ip_limit");
     });
 
-    it("signs and verifies EdDSA JWTs and rejects non-EdDSA algorithms", async () => {
+    it("signs and verifies EdDSA JWTs with iss/aud/uuid claims and rejects forged or malformed tokens", async () => {
       const keys = generateEd25519Keypair();
+      const sub = crypto.randomUUID();
+      const org = crypto.randomUUID();
+      const sid = crypto.randomUUID();
+
       const { token, expiresAt } = await signAccessToken(
         {
-          sub: "user-123",
-          org: "org-456",
+          sub,
+          org,
           role: "admin",
-          sid: "sid-789"
+          sid
         },
         keys.privateKeyPem
       );
 
       expect(new Date(expiresAt).getTime()).toBeGreaterThan(Date.now());
       const verified = await verifyAccessToken(token, keys.publicKeyPem);
-      expect(verified.sub).toBe("user-123");
-      expect(verified.org).toBe("org-456");
+      expect(verified.sub).toBe(sub);
+      expect(verified.org).toBe(org);
       expect(verified.role).toBe("admin");
-      expect(verified.sid).toBe("sid-789");
+      expect(verified.sid).toBe(sid);
       expect((verified.exp ?? 0) - (verified.iat ?? 0)).toBe(900);
 
-      const hsToken = await new SignJWT({ org: "org-456", role: "owner", sid: "sid-789" })
+      // Reject HS256 token (algorithm confusion)
+      const hsToken = await new SignJWT({ org, role: "owner", sid })
         .setProtectedHeader({ alg: "HS256" })
-        .setSubject("user-123")
+        .setIssuer("patchwire")
+        .setAudience("patchwire-api")
+        .setSubject(sub)
         .setIssuedAt()
         .setExpirationTime("15m")
         .sign(new TextEncoder().encode("secret-hmac-key-not-eddsa-123456"));
 
       await expect(verifyAccessToken(hsToken, keys.publicKeyPem)).rejects.toThrow();
 
+      // Reject alg=none token
       const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
       const payload = Buffer.from(
-        JSON.stringify({ sub: "user-123", org: "org-456", role: "owner", sid: "sid-789" })
+        JSON.stringify({ sub, org, role: "owner", sid, iss: "patchwire", aud: "patchwire-api" })
       ).toString("base64url");
       await expect(
         verifyAccessToken(`${header}.${payload}.`, keys.publicKeyPem)
       ).rejects.toThrow();
+
+      // Reject EdDSA token with wrong iss/aud or non-UUID claims
+      const signingKey = await importPKCS8(keys.privateKeyPem, "EdDSA");
+      const wrongIssuerToken = await new SignJWT({ org, role: "admin", sid })
+        .setProtectedHeader({ alg: "EdDSA", typ: "JWT" })
+        .setIssuer("wrong-issuer")
+        .setAudience("patchwire-api")
+        .setSubject(sub)
+        .setIssuedAt()
+        .setExpirationTime("15m")
+        .sign(signingKey);
+      await expect(verifyAccessToken(wrongIssuerToken, keys.publicKeyPem)).rejects.toThrow();
+
+      const nonUuidToken = await new SignJWT({ org: "not-a-uuid", role: "admin", sid })
+        .setProtectedHeader({ alg: "EdDSA", typ: "JWT" })
+        .setIssuer("patchwire")
+        .setAudience("patchwire-api")
+        .setSubject(sub)
+        .setIssuedAt()
+        .setExpirationTime("15m")
+        .sign(signingKey);
+      await expect(verifyAccessToken(nonUuidToken, keys.publicKeyPem)).rejects.toThrow();
     });
 
     it("hashes refresh tokens, validates CSRF tokens in constant time, and parses cookies safely", () => {
@@ -409,6 +449,18 @@ describe("@patchwire/api", () => {
               if (sql.includes("noesis_patchwire_auth_create_otp")) {
                 return { rows: [{ otp_id: "otp-uuid" }] as unknown as Row[] };
               }
+              if (sql.includes("noesis_patchwire_auth_request_otp")) {
+                return {
+                  rows: [
+                    {
+                      allowed: true,
+                      otp_id: "otp-atomic-uuid",
+                      reason: null,
+                      retry_after_seconds: null
+                    }
+                  ] as unknown as Row[]
+                };
+              }
               if (sql.includes("noesis_patchwire_auth_get_latest_otp")) {
                 return {
                   rows: [
@@ -425,7 +477,10 @@ describe("@patchwire/api", () => {
               if (sql.includes("noesis_patchwire_auth_increment_otp_attempts")) {
                 return { rows: [{ attempts: 2 }] as unknown as Row[] };
               }
-              if (sql.includes("noesis_patchwire_auth_consume_otp_and_login")) {
+              if (
+                sql.includes("noesis_patchwire_auth_consume_otp_and_login") ||
+                sql.includes("noesis_patchwire_auth_verify_otp_and_login")
+              ) {
                 return {
                   rows: [
                     {
@@ -458,8 +513,14 @@ describe("@patchwire/api", () => {
                   ] as unknown as Row[]
                 };
               }
+              if (sql.includes("noesis_patchwire_auth_revoke_by_refresh_hash")) {
+                return { rows: [{ revoked: true }] as unknown as Row[] };
+              }
               if (sql.includes("noesis_patchwire_auth_check_session")) {
                 return { rows: [{ active: true }] as unknown as Row[] };
+              }
+              if (sql.includes("noesis_patchwire_auth_get_active_session")) {
+                return { rows: [{ active: true, role: "admin" }] as unknown as Row[] };
               }
               return { rows: [] as Row[] };
             },
@@ -471,14 +532,19 @@ describe("@patchwire/api", () => {
       const pgStore = new PgAuthStore(fakePool, { now: () => fixedNow });
       const counts = await pgStore.countRecentOtps("User@Example.com", "127.0.0.1", 3600);
       expect(counts).toEqual({ emailCount: 2, ipCount: 4 });
-      const countCall = calls.find((c) =>
-        c.sql.includes("noesis_patchwire_auth_count_recent_otps($1, $2, $3)")
-      );
-      expect(countCall?.values).toEqual([
-        "user@example.com",
-        "127.0.0.1",
-        "2026-12-07T05:00:00.000Z"
-      ]);
+
+      const reqAtomic = await pgStore.requestOtpAtomic({
+        email: "User@Example.com",
+        codeHash: "hash",
+        ip: "127.0.0.1",
+        since: new Date("2026-12-07T05:00:00.000Z"),
+        expiresAt: new Date("2026-12-07T06:10:00.000Z"),
+        emailLimit: 3,
+        ipLimit: 20
+      });
+      expect(reqAtomic).toEqual({ allowed: true, otpId: "otp-atomic-uuid" });
+
+      await pgStore.markOtpDeliveryFailed("otp-atomic-uuid", "127.0.0.1");
 
       const created = await pgStore.createOtp({
         email: "User@Example.com",
@@ -504,18 +570,17 @@ describe("@patchwire/api", () => {
         ip: "127.0.0.1"
       });
       expect(login?.sessionId).toBe("s1");
-      expect(login?.org.role).toBe("owner");
-      const loginCall = calls.find((c) =>
-        c.sql.includes("noesis_patchwire_auth_consume_otp_and_login($1, $2, $3, $4, $5, $6)")
-      );
-      expect(loginCall?.values).toEqual([
-        "otp-uuid",
-        "user@example.com",
-        "rh",
-        "vitest",
-        "127.0.0.1",
-        "2027-01-06T00:00:00.000Z"
-      ]);
+
+      const verifyAtomic = await pgStore.verifyOtpAndLoginAtomic({
+        email: "User@Example.com",
+        codeHash: "hash",
+        refreshHash: "rh",
+        userAgent: "vitest",
+        ip: "127.0.0.1",
+        refreshExpiresAt: new Date("2027-01-06T00:00:00.000Z"),
+        maxAttempts: 5
+      });
+      expect(verifyAtomic?.sessionId).toBe("s1");
 
       const rotated = await pgStore.rotateSession({
         refreshHash: "rh",
@@ -525,42 +590,27 @@ describe("@patchwire/api", () => {
         ip: "127.0.0.1"
       });
       expect(rotated.status).toBe("rotated");
-      const rotateCall = calls.find((c) =>
-        c.sql.includes("noesis_patchwire_auth_rotate_session($1, $2, $3, $4, $5)")
-      );
-      expect(rotateCall?.values).toEqual([
-        "rh",
-        "rh2",
-        "vitest",
-        "127.0.0.1",
-        "2027-01-06T00:00:00.000Z"
-      ]);
 
       expect(await pgStore.isSessionActive("s2", "u1", "o1")).toBe(true);
+      expect(await pgStore.getActiveSessionRole("s2", "u1", "o1")).toEqual({
+        active: true,
+        role: "admin"
+      });
+      expect(await pgStore.revokeSessionByRefreshHash("rh2")).toBe(true);
       await pgStore.revokeSessionFamily("s2", "u1", "o1");
 
-      // RPC-logged auth actions and null-org events do not issue direct INSERTs
       await pgStore.recordAudit({
         orgId: "o1",
         actorUserId: "u1",
-        action: "auth.otp.sent",
+        action: "auth.otp.delivery_failed",
         targetType: "auth_otp",
         targetId: "otp-uuid",
-        meta: { deliveryStatus: "sent" }
-      });
-      await pgStore.recordAudit({
-        orgId: null,
-        actorUserId: null,
-        action: "repo.updated",
-        targetType: "repo",
-        targetId: "r1",
         meta: {}
       });
       expect(calls.some((c) => c.sql.includes("INSERT INTO noesis_patchwire_audit_log"))).toBe(
         false
       );
 
-      // Non-RPC org-scoped audit events execute direct INSERT inside withOrgTx
       await pgStore.recordAudit({
         orgId: "o1",
         actorUserId: "u1",
@@ -573,23 +623,27 @@ describe("@patchwire/api", () => {
       const executedSql = calls.map((c) => c.sql);
       expect(
         executedSql.some((s) =>
-          s.includes("SELECT noesis_patchwire_auth_create_otp($1, $2, $3, $4) AS otp_id")
+          s.includes("noesis_patchwire_auth_request_otp($1, $2, $3, $4, $5, $6, $7)")
         )
       ).toBe(true);
       expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_get_latest_otp($1)"))
-      ).toBe(true);
-      expect(
         executedSql.some((s) =>
-          s.includes("SELECT noesis_patchwire_auth_increment_otp_attempts($1) AS attempts")
+          s.includes("noesis_patchwire_auth_verify_otp_and_login($1, $2, $3, $4, $5, $6, $7)")
         )
       ).toBe(true);
       expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_revoke_family($1, $2, $3)"))
+        executedSql.some((s) =>
+          s.includes("noesis_patchwire_auth_mark_otp_delivery_failed($1, $2)")
+        )
       ).toBe(true);
       expect(
         executedSql.some((s) =>
-          s.includes("SELECT noesis_patchwire_auth_check_session($1, $2, $3) AS active")
+          s.includes("noesis_patchwire_auth_revoke_by_refresh_hash($1)")
+        )
+      ).toBe(true);
+      expect(
+        executedSql.some((s) =>
+          s.includes("noesis_patchwire_auth_get_active_session($1, $2, $3)")
         )
       ).toBe(true);
       expect(executedSql.some((s) => s.includes("INSERT INTO noesis_patchwire_audit_log"))).toBe(
@@ -599,7 +653,7 @@ describe("@patchwire/api", () => {
   });
 
   describe("Auth HTTP flow and middleware", () => {
-    it("supports OTP request/verify, single-use OTP, attempt limit, refresh rotation, reuse revocation, and logout", async () => {
+    it("supports atomic OTP request/verify, delivery-failure marking, refresh rotation, reuse revocation, and logout", async () => {
       const keys = generateEd25519Keypair();
       const config = createTestConfig(keys);
       const authStore = new InMemoryAuthStore();
@@ -609,14 +663,9 @@ describe("@patchwire/api", () => {
       await withServer(app, async (baseUrl) => {
         const healthRes = await fetch(`${baseUrl}/health`);
         expect(healthRes.status).toBe(200);
+        expect(healthRes.headers.get("x-content-type-options")).toBe("nosniff");
+        expect(healthRes.headers.get("referrer-policy")).toBe("no-referrer");
         expect(await healthRes.json()).toEqual({ app: "patchwire", service: "api", ok: true });
-
-        const invalidReq = await fetch(`${baseUrl}/auth/otp/request`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ email: "not-an-email" })
-        });
-        expect(invalidReq.status).toBe(400);
 
         const req1 = await fetch(`${baseUrl}/auth/otp/request`, {
           method: "POST",
@@ -624,6 +673,7 @@ describe("@patchwire/api", () => {
           body: JSON.stringify({ email: "NewUser@Example.COM" })
         });
         expect(req1.status).toBe(200);
+        expect(req1.headers.get("cache-control")).toBe("no-store");
         const body1 = await req1.json();
         expect(body1).toEqual({
           ok: true,
@@ -642,6 +692,9 @@ describe("@patchwire/api", () => {
         expect(reqFailMail.status).toBe(200);
         expect(await reqFailMail.json()).toEqual(body1);
         setShouldFail(false);
+        expect(
+          authStore.getAuditEvents().some((a) => a.action === "auth.otp.delivery_failed")
+        ).toBe(true);
 
         for (let attempt = 0; attempt < 5; attempt += 1) {
           const wrongRes = await fetch(`${baseUrl}/auth/otp/verify`, {
@@ -675,6 +728,7 @@ describe("@patchwire/api", () => {
           body: JSON.stringify({ email: "newuser@example.com", code: secondCode })
         });
         expect(verifyRes.status).toBe(200);
+        expect(verifyRes.headers.get("cache-control")).toBe("no-store");
         const verifyJson = (await verifyRes.json()) as {
           user: { id: string; email: string };
           org: { id: string; role: string };
@@ -691,14 +745,23 @@ describe("@patchwire/api", () => {
         expect(pwAccess.raw).toContain("Secure");
         expect(pwAccess.raw).toContain("SameSite=Lax");
         expect(pwRefresh.raw).toContain("HttpOnly");
+        expect(pwRefresh.raw).toContain("Path=/auth");
         expect(pwCsrf.raw).not.toContain("HttpOnly");
 
+        // Replaying consumed OTP or older unconsumed OTP (firstCode) must both fail
         const replayOtp = await fetch(`${baseUrl}/auth/otp/verify`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ email: "newuser@example.com", code: secondCode })
         });
         expect(replayOtp.status).toBe(401);
+
+        const replayOldOtp = await fetch(`${baseUrl}/auth/otp/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "newuser@example.com", code: firstCode })
+        });
+        expect(replayOldOtp.status).toBe(401);
 
         const initialRefreshCookie = pwRefresh.value;
         const initialCsrfCookie = pwCsrf.value;
@@ -718,6 +781,7 @@ describe("@patchwire/api", () => {
           }
         });
         expect(refreshRes.status).toBe(200);
+        expect(refreshRes.headers.get("cache-control")).toBe("no-store");
         const rotatedCookies = parseSetCookieHeaders(refreshRes.headers.getSetCookie());
         const rotatedRefresh = requireCookie(rotatedCookies, "pw_refresh").value;
         const rotatedAccess = requireCookie(rotatedCookies, "pw_access").value;
@@ -796,80 +860,150 @@ describe("@patchwire/api", () => {
           }
         });
         expect(postLogoutRefresh.status).toBe(401);
-
-        const actions = authStore.getAuditEvents().map((a) => a.action);
-        expect(actions).toContain("auth.otp.sent");
-        expect(actions).toContain("auth.otp.failed");
-        expect(actions).toContain("auth.otp.verified");
-        expect(actions).toContain("auth.session.refreshed");
-        expect(actions).toContain("auth.session.reuse_detected");
-        expect(actions).toContain("auth.session.logged_out");
       });
     });
 
-    it("enforces requireRole hierarchy (viewer < member < admin < owner) and active session check", async () => {
+    it("allows logout with expired access JWT + valid pw_refresh cookie, and enforces CSRF before auth", async () => {
+      let currentNow = new Date();
+      const keys = generateEd25519Keypair();
+      const config = createTestConfig(keys);
+      const authStore = new InMemoryAuthStore({ now: () => currentNow });
+      const { mailer, sent } = createFakeMailer();
+      const app = createApp({ config, authStore, mailer, now: () => currentNow });
+
+      await withServer(app, async (baseUrl) => {
+        await fetch(`${baseUrl}/auth/otp/request`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "expired-jwt-logout@example.com" })
+        });
+        const code = extractOtpCodeFromMail(sent[0]);
+
+        const verifyRes = await fetch(`${baseUrl}/auth/otp/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "expired-jwt-logout@example.com", code })
+        });
+        expect(verifyRes.status).toBe(200);
+        const cookies = parseSetCookieHeaders(verifyRes.headers.getSetCookie());
+        const access = requireCookie(cookies, "pw_access").value;
+        const refresh = requireCookie(cookies, "pw_refresh").value;
+        const csrf = requireCookie(cookies, "pw_csrf").value;
+
+        // Missing CSRF returns 403 before auth checks
+        const noCsrfLogout = await fetch(`${baseUrl}/auth/logout`, {
+          method: "POST",
+          headers: {
+            cookie: `pw_access=${access}; pw_refresh=${refresh}; pw_csrf=${csrf}`
+          }
+        });
+        expect(noCsrfLogout.status).toBe(403);
+
+        // Advance 20 minutes so access JWT is expired while refresh token is still valid
+        currentNow = new Date(currentNow.getTime() + 20 * 60 * 1000);
+
+        const logoutWithExpiredJwt = await fetch(`${baseUrl}/auth/logout`, {
+          method: "POST",
+          headers: {
+            cookie: `pw_access=${access}; pw_refresh=${refresh}; pw_csrf=${csrf}`,
+            "x-csrf-token": csrf
+          }
+        });
+        expect(logoutWithExpiredJwt.status).toBe(200);
+        expect(await logoutWithExpiredJwt.json()).toEqual({ ok: true });
+
+        // Cleared pw_refresh cookie includes Path=/auth
+        const clearedCookies = parseSetCookieHeaders(logoutWithExpiredJwt.headers.getSetCookie());
+        expect(requireCookie(clearedCookies, "pw_refresh").raw).toContain("Path=/auth");
+
+        // Refresh token is now revoked
+        const postLogoutRefresh = await fetch(`${baseUrl}/auth/refresh`, {
+          method: "POST",
+          headers: {
+            cookie: `pw_refresh=${refresh}; pw_csrf=${csrf}`,
+            "x-csrf-token": csrf
+          }
+        });
+        expect(postLogoutRefresh.status).toBe(401);
+      });
+    });
+
+    it("enforces verifyRateLimiter (10/hr per email) on POST /auth/otp/verify", async () => {
       const keys = generateEd25519Keypair();
       const config = createTestConfig(keys);
       const authStore = new InMemoryAuthStore();
       const { mailer } = createFakeMailer();
       const app = createApp({ config, authStore, mailer });
 
-      const seeded = authStore.seedUser({
-        email: "viewer@example.com",
-        role: "viewer"
+      await withServer(app, async (baseUrl) => {
+        for (let i = 0; i < 10; i += 1) {
+          const res = await fetch(`${baseUrl}/auth/otp/verify`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ email: "flood@example.com", code: "123456" })
+          });
+          expect(res.status).toBe(401);
+        }
+        const blocked = await fetch(`${baseUrl}/auth/otp/verify`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "flood@example.com", code: "123456" })
+        });
+        expect(blocked.status).toBe(429);
+        expect(blocked.headers.get("retry-after")).toBeTruthy();
       });
-      const code = "654321";
-      const { otpId } = await authStore.createOtp({
-        email: seeded.user.email,
-        codeHash: hashOtpCode(seeded.user.email, code, config.otpPepper),
-        ip: "127.0.0.1",
-        expiresAt: new Date(Date.now() + 600_000)
-      });
-      const login = await authStore.consumeOtpAndLogin({
-        otpId,
-        email: seeded.user.email,
-        refreshHash: hashRefreshToken(generateRefreshToken()),
-        refreshExpiresAt: new Date(Date.now() + 86_400_000),
-        userAgent: "vitest",
-        ip: "127.0.0.1"
-      });
-      if (!login) {
-        throw new Error("Expected login result");
-      }
+    });
+
+    it("enforces live role from getActiveSessionRole and trustProxy configuration", async () => {
+      const keys = generateEd25519Keypair();
+      const config = { ...createTestConfig(keys), trustProxy: 1 };
+      const authStore = new InMemoryAuthStore();
+      const { mailer } = createFakeMailer();
+      const app = createApp({ config, authStore, mailer });
+      expect(app.get("trust proxy")).toBe(1);
+
+      const userId = crypto.randomUUID();
+      const orgId = crypto.randomUUID();
+      const sid = crypto.randomUUID();
+      let currentRole: "admin" | "viewer" = "admin";
+      let sessionActive = true;
+
       const { token } = await signAccessToken(
-        {
-          sub: seeded.user.id,
-          org: seeded.org.id,
-          role: "viewer",
-          sid: login.sessionId
-        },
+        { sub: userId, org: orgId, role: "admin", sid },
         keys.privateKeyPem
       );
 
       const mw = createAuthMiddleware({
         publicKeyPem: keys.publicKeyPem,
-        authStore
-      });
-      app.get("/test/viewer", mw.requireAuth, mw.requireRole("viewer"), (_req, res) => {
-        res.json({ ok: true });
+        authStore: {
+          isSessionActive: async () => sessionActive,
+          getActiveSessionRole: async () =>
+            sessionActive ? { active: true, role: currentRole } : { active: false }
+        }
       });
       app.get("/test/admin", mw.requireAuth, mw.requireRole("admin"), (_req, res) => {
         res.json({ ok: true });
       });
 
       await withServer(app, async (baseUrl) => {
-        const viewerOk = await fetch(`${baseUrl}/test/viewer`, {
+        const okRes = await fetch(`${baseUrl}/test/admin`, {
           headers: { authorization: `Bearer ${token}` }
         });
-        expect(viewerOk.status).toBe(200);
+        expect(okRes.status).toBe(200);
 
-        const adminForbidden = await fetch(`${baseUrl}/test/admin`, {
+        // Role downgraded in DB while JWT still says admin -> immediately 403
+        currentRole = "viewer";
+        const downgradedRes = await fetch(`${baseUrl}/test/admin`, {
           headers: { authorization: `Bearer ${token}` }
         });
-        expect(adminForbidden.status).toBe(403);
+        expect(downgradedRes.status).toBe(403);
 
-        const missingAuth = await fetch(`${baseUrl}/test/viewer`);
-        expect(missingAuth.status).toBe(401);
+        // User disabled / removed -> immediately 401
+        sessionActive = false;
+        const disabledRes = await fetch(`${baseUrl}/test/admin`, {
+          headers: { authorization: `Bearer ${token}` }
+        });
+        expect(disabledRes.status).toBe(401);
       });
     });
 

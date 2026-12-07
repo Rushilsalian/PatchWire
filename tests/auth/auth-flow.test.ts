@@ -1,10 +1,20 @@
 import { createServer, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { decodeProtectedHeader, exportPKCS8, exportSPKI, generateKeyPair, jwtVerify } from "jose";
+import express from "express";
+import {
+  decodeProtectedHeader,
+  exportPKCS8,
+  exportSPKI,
+  generateKeyPair,
+  importPKCS8,
+  jwtVerify,
+  SignJWT
+} from "jose";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { AuthVerifyResult, OtpRequestResult, SessionClaims } from "@patchwire/shared";
+import type { AuthVerifyResult, OrgRole, OtpRequestResult, SessionClaims } from "@patchwire/shared";
 import { createApp } from "../../apps/api/src/app.js";
+import { createAuthMiddleware } from "../../apps/api/src/auth/middleware.js";
 import { InMemoryAuthStore } from "../../apps/api/src/auth/store.js";
 import type { ApiConfig } from "../../apps/api/src/config.js";
 import { withOrgTx, type PoolClientLike } from "../../apps/api/src/db/tx.js";
@@ -461,5 +471,248 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
       }
     });
     expect(authedAfterLogout.status).toBe(401);
+  });
+
+  it("blocks concurrent OTP verify attempts from bypassing the 5-attempt cap (SEC-P1-01)", async () => {
+    await requestOtp("concurrent-verify@example.com");
+    const validCode = sentEmails[0]?.code ?? "";
+    const wrongCode = validCode === "000000" ? "111111" : "000000";
+
+    const tenGuesses = await Promise.all(
+      Array.from({ length: 10 }, () => verifyOtp("concurrent-verify@example.com", wrongCode))
+    );
+    for (const res of tenGuesses) {
+      expect([400, 401]).toContain(res.status);
+      expect(res.headers.getSetCookie()).toHaveLength(0);
+    }
+
+    const otpAfterTen = await store.getLatestOtp("concurrent-verify@example.com");
+    expect(otpAfterTen?.attempts).toBe(5);
+
+    // Separate email below verify rate limit (10/hr) to assert 401 from 5-attempt cap specifically
+    await requestOtp("concurrent-cap@example.com");
+    const validCode2 = sentEmails[1]?.code ?? "";
+    const wrongCode2 = validCode2 === "000000" ? "111111" : "000000";
+
+    const sixGuesses = await Promise.all(
+      Array.from({ length: 6 }, () => verifyOtp("concurrent-cap@example.com", wrongCode2))
+    );
+    for (const res of sixGuesses) {
+      expect(res.status).toBe(401);
+      expect(res.headers.getSetCookie()).toHaveLength(0);
+    }
+
+    const validAfterCap = await verifyOtp("concurrent-cap@example.com", validCode2);
+    expect(validAfterCap.status).toBe(401);
+    expect(validAfterCap.headers.getSetCookie()).toHaveLength(0);
+  });
+
+  it("enforces per-email and per-IP rate limits on POST /auth/otp/verify (429)", async () => {
+    for (let i = 0; i < 10; i += 1) {
+      const res = await verifyOtp("verify-rl@example.com", "000000");
+      expect(res.status).toBe(401);
+    }
+
+    const eleventhEmail = await verifyOtp("verify-rl@example.com", "000000");
+    expect(eleventhEmail.status).toBe(429);
+    expect(eleventhEmail.headers.get("retry-after")).toBeTruthy();
+
+    // 20 more attempts across 2 other emails (total 30 from 127.0.0.1, ignoring 429)
+    for (const email of ["verify-ip-2@example.com", "verify-ip-3@example.com"]) {
+      for (let i = 0; i < 10; i += 1) {
+        const res = await verifyOtp(email, "000000");
+        expect(res.status).toBe(401);
+      }
+    }
+
+    const thirtyFirstIp = await verifyOtp("verify-ip-4@example.com", "000000");
+    expect(thirtyFirstIp.status).toBe(429);
+    expect(thirtyFirstIp.headers.get("retry-after")).toBeTruthy();
+  });
+
+  it("blocks concurrent POST /auth/otp/request calls from bypassing the 3/hr per-email limit (SEC-P1-02)", async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, () => requestOtp("concurrent-req@example.com"))
+    );
+
+    const statuses = responses.map((r) => r.status);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(3);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(3);
+    expect(sentEmails).toHaveLength(3);
+  });
+
+  it("allows POST /auth/logout with expired or missing pw_access when pw_refresh and X-CSRF-Token are valid (SEC-P1-05)", async () => {
+    // Case 1: expired pw_access + valid pw_refresh + matching X-CSRF-Token
+    await requestOtp("logout-expired@example.com");
+    const code1 = sentEmails[0]?.code ?? "";
+    const login1 = await verifyOtp("logout-expired@example.com", code1);
+    expect(login1.status).toBe(200);
+    const cookies1 = parseSetCookies(login1.headers);
+    const csrf1 = cookies1.get("pw_csrf")?.value ?? "";
+
+    currentTimeMs += 16 * 60 * 1000;
+    const logoutExpired = await fetch(`${baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: {
+        cookie: cookieHeaderFrom(cookies1),
+        "x-csrf-token": csrf1
+      }
+    });
+    expect(logoutExpired.status).toBe(200);
+
+    const refreshAfterExpiredLogout = await fetch(`${baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: {
+        cookie: cookieHeaderFrom(cookies1),
+        "x-csrf-token": csrf1
+      }
+    });
+    expect(refreshAfterExpiredLogout.status).toBe(401);
+
+    // Case 2: missing pw_access + valid pw_refresh + matching X-CSRF-Token
+    await requestOtp("logout-missing@example.com");
+    const code2 = sentEmails[1]?.code ?? "";
+    const login2 = await verifyOtp("logout-missing@example.com", code2);
+    expect(login2.status).toBe(200);
+    const cookies2 = parseSetCookies(login2.headers);
+    const refresh2 = cookies2.get("pw_refresh")?.value ?? "";
+    const csrf2 = cookies2.get("pw_csrf")?.value ?? "";
+
+    const logoutMissing = await fetch(`${baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: {
+        cookie: `pw_refresh=${refresh2}; pw_csrf=${csrf2}`,
+        "x-csrf-token": csrf2
+      }
+    });
+    expect(logoutMissing.status).toBe(200);
+
+    const refreshAfterMissingLogout = await fetch(`${baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: {
+        cookie: `pw_refresh=${refresh2}; pw_csrf=${csrf2}`,
+        "x-csrf-token": csrf2
+      }
+    });
+    expect(refreshAfterMissingLogout.status).toBe(401);
+  });
+
+  it("scopes pw_refresh cookie to path=/auth and sets Cache-Control: no-store and X-Content-Type-Options: nosniff (SEC-P1-10)", async () => {
+    const reqRes = await requestOtp("headers@example.com");
+    expect(reqRes.status).toBe(200);
+    expect(reqRes.headers.get("cache-control")?.toLowerCase()).toContain("no-store");
+    expect(reqRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const code = sentEmails[0]?.code ?? "";
+    const verifyRes = await verifyOtp("headers@example.com", code);
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.headers.get("cache-control")?.toLowerCase()).toContain("no-store");
+    expect(verifyRes.headers.get("x-content-type-options")).toBe("nosniff");
+
+    const verifyCookies = parseSetCookies(verifyRes.headers);
+    expect(verifyCookies.get("pw_refresh")?.attributes).toContain("path=/auth");
+    expect(verifyCookies.get("pw_access")?.attributes).toContain("path=/");
+    expect(verifyCookies.get("pw_csrf")?.attributes).toContain("path=/");
+
+    const csrf = verifyCookies.get("pw_csrf")?.value ?? "";
+    const refreshRes = await fetch(`${baseUrl}/auth/refresh`, {
+      method: "POST",
+      headers: {
+        cookie: cookieHeaderFrom(verifyCookies),
+        "x-csrf-token": csrf
+      }
+    });
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.headers.get("cache-control")?.toLowerCase()).toContain("no-store");
+    expect(refreshRes.headers.get("x-content-type-options")).toBe("nosniff");
+    const refreshCookies = parseSetCookies(refreshRes.headers);
+    expect(refreshCookies.get("pw_refresh")?.attributes).toContain("path=/auth");
+
+    const logoutRes = await fetch(`${baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: {
+        cookie: cookieHeaderFrom(refreshCookies),
+        "x-csrf-token": refreshCookies.get("pw_csrf")?.value ?? csrf
+      }
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get("cache-control")?.toLowerCase()).toContain("no-store");
+    expect(logoutRes.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("applies live role downgrades and disabled user status immediately on requireAuth (SEC-P1-04)", async () => {
+    let liveSessionState: { active: boolean; role?: OrgRole } = {
+      active: true,
+      role: "owner"
+    };
+
+    const middleware = createAuthMiddleware({
+      publicKeyPem: jwtPublicKeyPem,
+      authStore: {
+        isSessionActive: async () => liveSessionState.active,
+        getActiveSessionRole: async () => liveSessionState
+      },
+      now: () => new Date(currentTimeMs)
+    });
+
+    const rbacApp = express();
+    rbacApp.use(middleware.requireAuth);
+    rbacApp.get("/owner-only", middleware.requireRole("owner"), (_req, res) => {
+      res.status(200).json({ ok: true });
+    });
+    rbacApp.get("/viewer-ok", middleware.requireRole("viewer"), (_req, res) => {
+      res.status(200).json({ ok: true });
+    });
+
+    const rbacServer = createServer(rbacApp);
+    await new Promise<void>((resolve) => {
+      rbacServer.listen(0, "127.0.0.1", () => resolve());
+    });
+
+    try {
+      const addr = rbacServer.address() as AddressInfo;
+      const rbacUrl = `http://127.0.0.1:${addr.port}`;
+      const nowSec = Math.floor(currentTimeMs / 1000);
+      const token = await new SignJWT({
+        org: randomUUID(),
+        role: "owner",
+        sid: randomUUID()
+      })
+        .setProtectedHeader({ alg: "EdDSA", typ: "JWT" })
+        .setIssuer("patchwire")
+        .setAudience("patchwire-api")
+        .setSubject(randomUUID())
+        .setIssuedAt(nowSec)
+        .setExpirationTime(nowSec + 900)
+        .sign(await importPKCS8(jwtPrivateKeyPem, "EdDSA"));
+
+      const ownerBefore = await fetch(`${rbacUrl}/owner-only`, {
+        headers: { authorization: `Bearer ${token}` }
+      });
+      expect(ownerBefore.status).toBe(200);
+
+      // Live role downgrade takes immediate effect without waiting for JWT expiry
+      liveSessionState = { active: true, role: "viewer" };
+      const ownerAfterDowngrade = await fetch(`${rbacUrl}/owner-only`, {
+        headers: { authorization: `Bearer ${token}` }
+      });
+      expect(ownerAfterDowngrade.status).toBe(403);
+
+      const viewerAfterDowngrade = await fetch(`${rbacUrl}/viewer-ok`, {
+        headers: { authorization: `Bearer ${token}` }
+      });
+      expect(viewerAfterDowngrade.status).toBe(200);
+
+      // Live user disablement / session revocation takes immediate effect
+      liveSessionState = { active: false };
+      const afterDisable = await fetch(`${rbacUrl}/viewer-ok`, {
+        headers: { authorization: `Bearer ${token}` }
+      });
+      expect(afterDisable.status).toBe(401);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        rbacServer.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });

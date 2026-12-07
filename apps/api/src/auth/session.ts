@@ -8,6 +8,7 @@ export const ACCESS_COOKIE_NAME = "pw_access";
 export const REFRESH_COOKIE_NAME = "pw_refresh";
 export const CSRF_COOKIE_NAME = "pw_csrf";
 export const CSRF_HEADER_NAME = "x-csrf-token";
+export const REFRESH_COOKIE_PATH = "/auth";
 
 const BASE_COOKIE_OPTIONS: CookieOptions = {
   secure: true,
@@ -61,7 +62,7 @@ export interface AuthCookieTokens {
 }
 
 /**
- * Sets `pw_access`, `pw_refresh`, and `pw_csrf` cookies with PRD-mandated security flags.
+ * Sets `pw_access`, `pw_refresh` (scoped to `/auth`), and `pw_csrf` cookies with PRD security flags.
  */
 export function setAuthCookies(res: Response, tokens: AuthCookieTokens): void {
   res.cookie(ACCESS_COOKIE_NAME, tokens.accessToken, {
@@ -72,6 +73,7 @@ export function setAuthCookies(res: Response, tokens: AuthCookieTokens): void {
 
   res.cookie(REFRESH_COOKIE_NAME, tokens.refreshToken, {
     ...BASE_COOKIE_OPTIONS,
+    path: REFRESH_COOKIE_PATH,
     httpOnly: true,
     maxAge: REFRESH_TOKEN_TTL_SECONDS * 1000
   });
@@ -93,6 +95,7 @@ export function clearAuthCookies(res: Response): void {
   });
   res.clearCookie(REFRESH_COOKIE_NAME, {
     ...BASE_COOKIE_OPTIONS,
+    path: REFRESH_COOKIE_PATH,
     httpOnly: true
   });
   res.clearCookie(CSRF_COOKIE_NAME, {
