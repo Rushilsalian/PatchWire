@@ -13,3 +13,6 @@ export function createWorkspaceHealth(service: string): WorkspaceHealth {
     ok: true
   };
 }
+
+export * from "./types/domain.js";
+export * from "./types/auth.js";
