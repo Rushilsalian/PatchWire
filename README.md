@@ -1,53 +1,103 @@
-# Patchwire: Antigravity Kit
+# Patchwire by Noesis
 
-Drop-in instructions for building Patchwire (see `docs/PRD.md`) with Google Antigravity's multi-agent Manager.
+Patchwire is a GitHub App that keeps TypeScript codebases working when third-party APIs change. It monitors vendor OpenAPI specs and changelogs for breaking changes, locates every affected call site in connected repositories using TypeScript AST analysis (`ts-morph`), generates a targeted patch limited to those sites, verifies the change in an isolated sandbox with `tsc` and the repository's own test suite, and opens a pull request containing a change summary, changelog link, and confidence score.
 
-## Setup (5 minutes)
+- **Source of truth:** [`docs/PRD.md`](docs/PRD.md)
+- **Global engineering & security rules:** [`GEMINI.md`](GEMINI.md) (and [`.agent/rules/patchwire.md`](.agent/rules/patchwire.md))
+- **Contributor & multi-agent guide:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-1. Extract this zip into the root of your new Patchwire git repo (or extract it and `git init`).
-2. Open the folder as an Antigravity workspace.
-3. Rules load automatically from `.agent/rules/patchwire.md`. `GEMINI.md` is an identical copy for versions that read that file instead. Keep one if you prefer; delete the other to avoid duplicate loading.
-4. In Antigravity settings: plans require review; terminal commands touching the database, secrets, or deploys require approval.
+## Monorepo Structure
 
-## Run a phase
+```text
+apps/
+  web/                 # React + TypeScript dashboard (deployed on Vercel)
+  api/                 # Node + Express REST API (/v1), custom email-OTP auth, GitHub webhooks
+  worker/              # Node + TypeScript worker: shallow clone, ts-morph AST scan, sandbox verify, patch orchestration
+packages/
+  shared/              # Shared TypeScript types and contracts (Architect-owned)
+  llm/                 # Internal LLM wrapper (ONLY module allowed to call the Anthropic API)
+supabase/
+  migrations/          # Forward-only SQL migrations (noesis_patchwire_* tables, RLS, pgmq, pgvector)
+  functions/           # Supabase Edge Functions (spec-watch, embeddings)
+docs/
+  adr/                 # Architecture Decision Records (template: docs/adr/000-template.md)
+  phase-reports/       # Phase exit-gate walkthroughs and verification evidence
+  security/            # Security review artifacts
+scripts/               # Local development and Supabase helper scripts
+prompts/               # Antigravity multi-agent phase prompts
+```
 
-1. Open **Manager view**, start a new conversation.
-2. Paste the phase file, or send: `Read and execute prompts/phase-<n>-<name>.md`.
-3. The Lead agent posts a Task List and Implementation Plan. **Read it before approving.** Check that each role owns different files.
-4. Approve. Sub-agents work in parallel on their own branches.
-5. Verify the exit gate in `docs/phase-reports/P<n>.md`, do the human checkpoint at the bottom of the prompt, merge, tag `phase-<n>-done`.
-6. Optionally run `prompts/review-gate.md` in a fresh conversation for an independent review.
+## Prerequisites
 
-Run phases in order, one at a time.
+- **Node.js:** `24+`
+- **npm:** Workspace-capable npm bundled with Node 24+
+- **Docker:** Required to run the local Supabase stack (Postgres, `pgmq`, `pgvector`, Edge Functions)
 
-## Phases
+## Quickstart
+
+1. **Install dependencies:**
+   ```bash
+   npm ci
+   ```
+2. **Configure environment variables:**
+   Copy `.env.example` to `.env` and populate your local values (never commit `.env` or real secrets).
+3. **Start local Supabase:**
+   - macOS / Linux:
+     ```bash
+     ./scripts/dev-supabase.sh
+     ```
+   - Windows (PowerShell):
+     ```powershell
+     ./scripts/dev-supabase.ps1
+     ```
+4. **Verify workspace health:**
+   ```bash
+   npm run typecheck
+   npm run lint
+   npm test
+   ```
+
+## Antigravity Multi-Agent Workflow
+
+Patchwire is built in gated phases using Google Antigravity's Manager view. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) for branch naming (`agent/<role>/<phase>-<slug>`), file ownership, ADR rules, and the Definition of Done.
+
+### Setup (Antigravity Workspace)
+
+1. Open the repository root as an Antigravity workspace.
+2. Rules load automatically from [`.agent/rules/patchwire.md`](.agent/rules/patchwire.md) (mirrored by [`GEMINI.md`](GEMINI.md)).
+3. Ensure Antigravity settings require plan review and approval for terminal commands touching the database, secrets, or deploys.
+
+### Running a Phase
+
+1. Open **Manager view** and start a new conversation.
+2. Send: `Read and execute prompts/phase-<n>-<name>.md`.
+3. Review the Lead agent's Task List and Implementation Plan (verify disjoint file ownership) before approving.
+4. Once sub-agents complete, verify the exit gate in `docs/phase-reports/P<n>.md`, complete the human checkpoint at the bottom of the phase prompt, merge via Lead, and tag `phase-<n>-done`.
+5. Optionally run [`prompts/review-gate.md`](prompts/review-gate.md) in a fresh conversation for an independent QA/security review.
+
+Run phases sequentially, one at a time:
 
 | # | Prompt | Goal |
 | --- | --- | --- |
-| 0 | [Bootstrap, ADRs, decisions](prompts/phase-0-bootstrap-adrs.md) | Repo skeleton, CI, and the decision records the PRD says must be approved before code. No feature code. |
-| 1 | [Data, tenancy, and auth](prompts/phase-1-data-tenancy-auth.md) | The full schema, RLS, roles, queue, and custom email-OTP auth. Everything later depends on tenant isolation being provably correct. |
-| 2 | [Spec Watcher and diff (M1)](prompts/phase-2-spec-watcher.md) | Detect vendor changes within 1 hour and classify them correctly for the MVP vendor. |
-| 3 | [GitHub App and Scanner (M2)](prompts/phase-3-github-app-scanner.md) | Install flow, webhooks, and an AST scanner that finds exactly the call sites a change affects. |
-| 4 | [Patch Engine, verification, and PR creation (M3)](prompts/phase-4-patch-engine-pr.md) | Turn located call sites into a verified patch and a PR. This phase is the product's core, so it has the most reviewers. |
-| 5 | [Dashboard and outcome capture (M4)](prompts/phase-5-dashboard-outcomes.md) | Customers can see repos, changes, and PRs, and every PR outcome is recorded for evals and the north-star metric. |
-| 6 | [Hardening and launch readiness](prompts/phase-6-hardening-launch.md) | Make it safe and measurable to run for design partners and then paying customers. |
+| 0 | [Bootstrap, ADRs, decisions](prompts/phase-0-bootstrap-adrs.md) | Monorepo skeleton, CI, and decision records requiring human approval before feature code. |
+| 1 | [Data, tenancy, and auth](prompts/phase-1-data-tenancy-auth.md) | Full `noesis_patchwire_*` schema, RLS, roles, `pgmq` queue, and custom email-OTP auth. |
+| 2 | [Spec Watcher and diff (M1)](prompts/phase-2-spec-watcher.md) | Detect vendor API changes within 1 hour and classify them accurately for the MVP vendor. |
+| 3 | [GitHub App and Scanner (M2)](prompts/phase-3-github-app-scanner.md) | GitHub App install flow, webhooks, and `ts-morph` AST call-site scanner. |
+| 4 | [Patch Engine, verification, and PR creation (M3)](prompts/phase-4-patch-engine-pr.md) | Generate scoped patches, verify in an egress-off sandbox, and open PRs. |
+| 5 | [Dashboard and outcome capture (M4)](prompts/phase-5-dashboard-outcomes.md) | Dashboard for repos, changes, and PRs plus outcome tracking for evals. |
+| 6 | [Hardening and launch readiness](prompts/phase-6-hardening-launch.md) | Operational hardening, metrics, and launch readiness for design partners. |
 
-## Other prompts
+### Supporting Prompts & Docs
 
-- `prompts/review-gate.md`: independent security and QA review of a finished phase.
-- `prompts/fix-loop.md`: turn review findings or your notes into test-first fixes.
-- `prompts/blocked-or-ambiguous.md`: force an agent to list ambiguities instead of guessing.
+- [`prompts/review-gate.md`](prompts/review-gate.md): Independent security and QA review of a completed phase.
+- [`prompts/fix-loop.md`](prompts/fix-loop.md): Turn review findings or human notes into test-first fixes.
+- [`prompts/blocked-or-ambiguous.md`](prompts/blocked-or-ambiguous.md): Force agents to surface ambiguities rather than guess.
+- [`docs/adr/000-template.md`](docs/adr/000-template.md): Standard one-page ADR template.
+- [`docs/prd-gaps.md`](docs/prd-gaps.md): Known PRD gaps already accounted for in phase prompts.
+- [`docs/open-questions.md`](docs/open-questions.md): Escalation log where agents park ambiguities for human decisions.
 
-## Files
+### Decisions Reserved for Humans
 
-- `.agent/rules/patchwire.md`, `GEMINI.md`: global rules every agent inherits (stack lock, tenancy, security, multi-agent protocol).
-- `docs/PRD.md`: source of truth.
-- `docs/prd-gaps.md`: gaps in the PRD already handled by the prompts.
-- `docs/open-questions.md`: where agents park questions; answer them here.
-- `docs/adr/`, `docs/phase-reports/`, `docs/security/`: filled by agents.
-
-## Decisions only you can make
-
-- MVP vendor and worker host (Phase 0 ADRs recommend; you approve).
-- Creating the real GitHub App and adding production secrets (agents never handle them).
-- Labeling `docs/m1-review-sheet.md` in Phase 2 and running real design-partner PRs after Phase 5.
+- Selecting the MVP vendor and worker host (recommended in Phase 0 ADRs; approved by human).
+- Creating the production GitHub App and provisioning production secrets.
+- Labeling `docs/m1-review-sheet.md` in Phase 2 and approving design-partner PR rollouts after Phase 5.
