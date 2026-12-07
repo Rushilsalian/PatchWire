@@ -1,5 +1,7 @@
 -- Phase 1 Migration 003: RLS Enforcement, Least-Privilege Grants, and Auth RPCs
 
+set search_path = public, extensions, pg_catalog;
+
 -- ---------------------------------------------------------------------------
 -- 1. Enable AND Force RLS on every noesis_patchwire_* table in public
 -- ---------------------------------------------------------------------------
@@ -20,22 +22,57 @@ end
 $$;
 
 -- ---------------------------------------------------------------------------
--- 2. Revoke ALL from PUBLIC, anon, authenticated on public objects
+-- 2. Revoke ALL from PUBLIC, anon, authenticated ONLY on noesis_patchwire_* objects
+--    (preserves any sibling app objects on a shared Supabase database).
 -- ---------------------------------------------------------------------------
-revoke all on all tables in schema public from public;
-revoke all on all sequences in schema public from public;
-revoke all on all functions in schema public from public;
-
 do $$
 declare
+  obj record;
   r text;
 begin
-  foreach r in array array['anon', 'authenticated'] loop
-    if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on all tables in schema public from %I', r);
-      execute format('revoke all on all sequences in schema public from %I', r);
-      execute format('revoke all on all functions in schema public from %I', r);
-    end if;
+  for obj in
+    select tablename as name
+      from pg_tables
+     where schemaname = 'public'
+       and tablename like 'noesis\_patchwire\_%' escape '\'
+  loop
+    execute format('revoke all on table public.%I from public', obj.name);
+    foreach r in array array['anon', 'authenticated'] loop
+      if exists (select 1 from pg_roles where rolname = r) then
+        execute format('revoke all on table public.%I from %I', obj.name, r);
+      end if;
+    end loop;
+  end loop;
+
+  for obj in
+    select c.relname as name
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'public'
+       and c.relkind = 'S'
+       and c.relname like 'noesis\_patchwire\_%' escape '\'
+  loop
+    execute format('revoke all on sequence public.%I from public', obj.name);
+    foreach r in array array['anon', 'authenticated'] loop
+      if exists (select 1 from pg_roles where rolname = r) then
+        execute format('revoke all on sequence public.%I from %I', obj.name, r);
+      end if;
+    end loop;
+  end loop;
+
+  for obj in
+    select p.oid::regprocedure as sig
+      from pg_proc p
+      join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public'
+       and p.proname like 'noesis\_patchwire\_%' escape '\'
+  loop
+    execute format('revoke all on function %s from public', obj.sig);
+    foreach r in array array['anon', 'authenticated'] loop
+      if exists (select 1 from pg_roles where rolname = r) then
+        execute format('revoke all on function %s from %I', obj.sig, r);
+      end if;
+    end loop;
   end loop;
 end
 $$;
@@ -865,9 +902,23 @@ do $$
 begin
   if exists (select 1 from pg_namespace where nspname = 'pgmq') then
     grant usage on schema pgmq to noesis_worker;
-    grant execute on all functions in schema pgmq to noesis_worker;
-    grant select, insert, update, delete on all tables in schema pgmq to noesis_worker;
-    grant usage, select, update on all sequences in schema pgmq to noesis_worker;
+    begin
+      grant execute on all functions in schema pgmq to noesis_worker;
+    exception when insufficient_privilege then
+      null;
+    end;
+    begin
+      grant select, insert, update, delete on table pgmq.q_noesis_patchwire_jobs to noesis_worker;
+      grant select, insert, update, delete on table pgmq.a_noesis_patchwire_jobs to noesis_worker;
+      grant select, insert, update, delete on table pgmq.meta to noesis_worker;
+    exception when undefined_table or insufficient_privilege then
+      null;
+    end;
+    begin
+      grant usage, select, update on all sequences in schema pgmq to noesis_worker;
+    exception when insufficient_privilege then
+      null;
+    end;
   end if;
 end
 $$;

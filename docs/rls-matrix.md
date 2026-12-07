@@ -5,7 +5,7 @@ This document defines Row-Level Security (RLS), role privileges, and `SECURITY D
 ## Global Security Invariants
 
 - **RLS Enabled + Forced:** Every `public.noesis_patchwire_*` table has `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
-- **No PostgREST / Supabase Auth:** `PUBLIC`, `anon`, and `authenticated` have **zero** privileges on schema `public`, tables, sequences, and functions (both existing and default privileges).
+- **No PostgREST / Supabase Auth:** `PUBLIC`, `anon`, and `authenticated` have **zero** privileges on every `public.noesis_patchwire_*` table, sequence, and function (scoped strictly to `noesis_patchwire_*` objects so sibling apps on a shared Supabase project remain unaffected).
 - **Runtime Roles (No `BYPASSRLS`, No `SUPERUSER`, Hardened Credentials):**
   - `noesis_app`: Express API connection role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`). Migration `004` removes any default password and sets `NOLOGIN`/`PASSWORD NULL` (`SEC-P1-03`); local dev restores `LOGIN` credentials in `supabase/seed.sql`, while staging/production provision vault-managed credentials out-of-band. Every request executes inside a transaction setting `set_config('app.user_id', ..., true)` and `set_config('app.org_id', ..., true)`.
   - `noesis_worker`: Background worker connection role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOINHERIT`), similarly hardened to `NOLOGIN`/`PASSWORD NULL` in migration `004`. Scopes tenant queries explicitly via `app.org_id` and records audit rows for cross-org jobs. Also holds `USAGE` on `pgmq` and `EXECUTE`/table privileges on `pgmq` queues.

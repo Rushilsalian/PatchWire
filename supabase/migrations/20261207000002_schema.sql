@@ -1,6 +1,8 @@
 -- Phase 1 Migration 002: Patchwire Core Schema & pgmq Queue
 -- Matches docs/PRD.md Data Model (all 16 noesis_patchwire_* tables in public).
 
+set search_path = public, extensions, pg_catalog;
+
 -- ---------------------------------------------------------------------------
 -- Identity & Tenancy
 -- ---------------------------------------------------------------------------

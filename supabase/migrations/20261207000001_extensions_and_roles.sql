@@ -1,24 +1,25 @@
--- Phase 1 Migration 001: Extensions, Roles, and Default Privilege Lockdown
+-- Phase 1 Migration 001: Extensions, Roles, and Schema Usage
 -- Forward-only migration per GEMINI.md and docs/PRD.md.
+-- Shared Supabase safe: never alters/revokes non-Patchwire objects in public.
 
 -- ---------------------------------------------------------------------------
 -- 1. Required Postgres Extensions
 -- ---------------------------------------------------------------------------
-create extension if not exists citext;
-create extension if not exists vector;
-create extension if not exists pg_cron;
-create extension if not exists pg_net;
+create extension if not exists citext with schema extensions;
+create extension if not exists vector with schema extensions;
+create extension if not exists pg_cron with schema pg_catalog;
+create extension if not exists pg_net with schema extensions;
 create extension if not exists pgmq;
 
 -- ---------------------------------------------------------------------------
--- 2. Application & Worker Database Roles (no BYPASSRLS, no SUPERUSER)
+-- 2. Application & Worker Database Roles (no BYPASSRLS, no SUPERUSER, NOLOGIN)
+--    Passwords are set out-of-band in production or via seed.sql in dev/test.
 -- ---------------------------------------------------------------------------
 do $$
 begin
   if not exists (select 1 from pg_roles where rolname = 'noesis_app') then
     create role noesis_app
-      login
-      password 'noesis_app_dev'
+      nologin
       nosuperuser
       nocreatedb
       nocreaterole
@@ -28,8 +29,7 @@ begin
 
   if not exists (select 1 from pg_roles where rolname = 'noesis_worker') then
     create role noesis_worker
-      login
-      password 'noesis_worker_dev'
+      nologin
       nosuperuser
       nocreatedb
       nocreaterole
@@ -40,37 +40,11 @@ end
 $$;
 
 -- ---------------------------------------------------------------------------
--- 3. Schema & Default Privilege Lockdown
---    Deny PUBLIC, anon, and authenticated on public schema objects by default.
+-- 3. Minimal Schema USAGE for Runtime Roles
+--    Per-object revocations for anon/authenticated/PUBLIC are scoped strictly
+--    to noesis_patchwire_* objects in Migration 003 so shared-project tables
+--    (e.g. Noesis) in public remain unaffected.
 -- ---------------------------------------------------------------------------
-revoke all on schema public from public;
-revoke all on all tables in schema public from public;
-revoke all on all sequences in schema public from public;
-revoke all on all functions in schema public from public;
-
-alter default privileges in schema public revoke all on tables from public;
-alter default privileges in schema public revoke all on sequences from public;
-alter default privileges in schema public revoke all on functions from public;
-
-do $$
-declare
-  r text;
-begin
-  foreach r in array array['anon', 'authenticated'] loop
-    if exists (select 1 from pg_roles where rolname = r) then
-      execute format('revoke all on schema public from %I', r);
-      execute format('revoke all on all tables in schema public from %I', r);
-      execute format('revoke all on all sequences in schema public from %I', r);
-      execute format('revoke all on all functions in schema public from %I', r);
-      execute format('alter default privileges in schema public revoke all on tables from %I', r);
-      execute format('alter default privileges in schema public revoke all on sequences from %I', r);
-      execute format('alter default privileges in schema public revoke all on functions from %I', r);
-    end if;
-  end loop;
-end
-$$;
-
--- Grant minimal schema USAGE to runtime roles (table/function grants applied in 003)
 grant usage on schema public to noesis_app, noesis_worker;
 
 do $$

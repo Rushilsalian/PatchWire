@@ -1,6 +1,8 @@
 -- Phase 1 Migration 004: Security Review Remediation & Auth Hardening
 -- Remediates SEC-P1-01 through SEC-P1-08 (forward-only migration).
 
+set search_path = public, extensions, pg_catalog;
+
 -- ---------------------------------------------------------------------------
 -- 1. SEC-P1-03: Remove hardcoded dev passwords from migration-provisioned roles
 --    Local dev environments restore LOGIN + dev passwords via supabase/seed.sql.

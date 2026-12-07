@@ -2,26 +2,23 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Push Patchwire SQL migrations to a hosted Supabase dev/test database on Windows (Docker-free).
-# Prerequisites: Node.js 24+/npx installed and SUPABASE_DB_URL or TEST_DATABASE_URL set.
+# Apply pending Patchwire SQL migrations to a hosted Supabase project on Windows (Docker-free, shared-DB safe).
+# Prerequisites: Node.js 24+/npx installed and SUPABASE_PROJECT_REF, SUPABASE_DB_URL, or TEST_DATABASE_URL set.
 
-if (-not (Get-Command npx -ErrorAction SilentlyContinue)) {
-    Write-Error "Error: 'npx' not found in PATH. Install Node.js 24+ first."
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Error "Error: 'node' not found in PATH. Install Node.js 24+ first."
     exit 1
 }
 
-$dbUrl = if ($env:SUPABASE_DB_URL) { $env:SUPABASE_DB_URL } elseif ($env:TEST_DATABASE_URL) { $env:TEST_DATABASE_URL } else { '' }
-if ([string]::IsNullOrWhiteSpace($dbUrl)) {
-    Write-Error "Error: Set SUPABASE_DB_URL or TEST_DATABASE_URL to your hosted Supabase Postgres connection string."
+$remoteTarget = if ($env:SUPABASE_DB_URL) { $env:SUPABASE_DB_URL } elseif ($env:TEST_DATABASE_URL) { $env:TEST_DATABASE_URL } elseif ($env:SUPABASE_PROJECT_REF) { $env:SUPABASE_PROJECT_REF } else { '' }
+if ([string]::IsNullOrWhiteSpace($remoteTarget)) {
+    Write-Error "Error: Set SUPABASE_PROJECT_REF (e.g. whegskwiqjcllpwkfiro), SUPABASE_DB_URL, or TEST_DATABASE_URL."
     exit 1
 }
 
-Write-Host "Pushing Supabase migrations to remote Postgres (Docker-free)..."
-& npx supabase db push --remote $dbUrl --yes
+Write-Host "Applying pending Patchwire migrations to remote target (Docker-free)..."
+& node scripts/apply-migrations.mjs $remoteTarget
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "Error: 'npx supabase db push' failed with exit code $LASTEXITCODE."
+    Write-Error "Error: 'node scripts/apply-migrations.mjs' failed with exit code $LASTEXITCODE."
     exit $LASTEXITCODE
 }
-
-Write-Host ""
-Write-Host "Migrations applied. Run live RLS/RPC tests with: npm run test:db"

@@ -54,7 +54,7 @@ jobs:
 
       - name: Push migrations to hosted test Supabase DB
         if: ${{ secrets.TEST_DATABASE_URL != '' }}
-        run: npx supabase db push --remote "${{ secrets.TEST_DATABASE_URL }}" --include-all --yes
+        run: node scripts/apply-migrations.mjs "${{ secrets.TEST_DATABASE_URL }}"
 
       - name: Run live Postgres RLS and RPC integration tests
         if: ${{ secrets.TEST_DATABASE_URL != '' }}
