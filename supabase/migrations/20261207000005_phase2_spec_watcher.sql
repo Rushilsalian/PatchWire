@@ -19,7 +19,7 @@ insert into public.noesis_patchwire_vendors (
 values (
   'stripe',
   'Stripe',
-  'https://raw.githubusercontent.com/stripe/openapi/master/latest/spec3.json',
+  'https://raw.githubusercontent.com/stripe/openapi/master/latest/openapi.spec3.json',
   'https://stripe.com/docs/changelog',
   'openapi',
   30
