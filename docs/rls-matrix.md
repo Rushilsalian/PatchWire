@@ -65,3 +65,16 @@ All `noesis_patchwire_auth_*` RPCs follow strict `SECURITY DEFINER` hardening:
 | `noesis_patchwire_auth_revoke_by_refresh_hash(p_refresh_hash)` | (`SEC-P1-05`) Locates a session by `refresh_hash` (supporting logout even after the 15-minute access JWT expires), revokes all active rows in its `family_id`, and logs `auth.session.logged_out`. |
 | `noesis_patchwire_auth_check_session(p_session_id, p_user_id, p_org_id)` | (`SEC-P1-04`) Returns `true` iff the JWT's `sid` exists, matches `(p_user_id, p_org_id)`, is unrevoked and unexpired, the user has `status = 'active'`, and an active membership row exists for `(org_id, user_id)`. |
 | `noesis_patchwire_auth_get_active_session(p_session_id, p_user_id, p_org_id)` | (`SEC-P1-04`) Returns `(active, role)` using live `users.status = 'active'` and `memberships.role` so role downgrades, membership removals, and user deactivation take effect immediately on the next request. |
+
+
+---
+
+## Phase 2 Additions (Spec Watcher, Snapshots, and Fan-Out)
+
+- **Private Snapshot Bucket (`storage.buckets` / `storage.objects`):** `noesis_patchwire_snapshots` is created with `public = false` (and restrictive `anon`/`authenticated` denial policies where table ownership permits) so vendor OpenAPI snapshots are accessible only to backend service/Edge Function workflows.
+- **Idempotency Indexes:**
+  - `uq_noesis_patchwire_scans_repo_change` on `noesis_patchwire_scans (repo_id, change_id)` guarantees at-most-one scan row per `(repo, change)`.
+  - `uq_noesis_patchwire_changes_dedupe` prevents duplicate `noesis_patchwire_changes` rows on retried `diff_spec` or changelog runs.
+- **Fan-Out & Cron Functions:**
+  - `public.noesis_patchwire_fanout_breaking_change(p_change_id uuid)`: `SECURITY DEFINER`, `owner to postgres`, `SET search_path = public, pgmq, extensions, pg_temp`, `EXECUTE` granted **only** to `noesis_worker` (revoked from `PUBLIC`, `anon`, `authenticated`, `noesis_app`). Enqueues `scan_repo` jobs onto `noesis_patchwire_jobs` for enabled repos on active installations and records a `worker.fanout` row in `noesis_patchwire_audit_log`.
+  - `public.noesis_patchwire_trigger_spec_watch()`: `SECURITY INVOKER` helper invoked every 30 minutes by `pg_cron` job `noesis_patchwire_spec_watch_cron` (`*/30 * * * *`), reading Vault secrets `noesis_patchwire_supabase_url` and `noesis_patchwire_cron_secret` and calling `spec-watch` via `pg_net`.
