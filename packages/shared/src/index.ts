@@ -16,3 +16,4 @@ export function createWorkspaceHealth(service: string): WorkspaceHealth {
 
 export * from "./types/domain.js";
 export * from "./types/auth.js";
+export * from "./types/spec.js";
