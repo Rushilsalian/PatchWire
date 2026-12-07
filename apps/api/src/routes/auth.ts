@@ -242,7 +242,8 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
         role: loginResult.org.role,
         sid: loginResult.sessionId
       },
-      deps.config.jwtPrivateKey
+      deps.config.jwtPrivateKey,
+      { now: now() }
     );
     const csrfToken = generateCsrfToken();
 
@@ -320,7 +321,8 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
           role: rotation.role,
           sid: rotation.sessionId
         },
-        deps.config.jwtPrivateKey
+        deps.config.jwtPrivateKey,
+        { now: now() }
       );
       const csrfToken = generateCsrfToken();
 

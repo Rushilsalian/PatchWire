@@ -13,6 +13,15 @@ import type {
   RotateSessionResult
 } from "./store.js";
 
+const RPC_LOGGED_AUTH_ACTIONS = new Set<string>([
+  "auth.otp.sent",
+  "auth.otp.failed",
+  "auth.otp.verified",
+  "auth.session.refreshed",
+  "auth.session.reuse_detected",
+  "auth.session.logged_out"
+]);
+
 interface CountRecentOtpsRow {
   readonly email_count: string | number;
   readonly ip_count: string | number;
@@ -25,16 +34,16 @@ interface CreateOtpRow {
 
 interface GetLatestOtpRow {
   readonly id: string;
-  readonly email: string;
+  readonly email?: string | undefined;
   readonly code_hash: string;
   readonly attempts: number;
   readonly expires_at: Date | string;
   readonly consumed_at: Date | string | null;
-  readonly created_at: Date | string;
+  readonly created_at?: Date | string | undefined;
 }
 
 interface IncrementOtpAttemptsRow {
-  readonly attempts: number;
+  readonly attempts: number | null;
 }
 
 interface ConsumeOtpAndLoginRow {
@@ -45,13 +54,14 @@ interface ConsumeOtpAndLoginRow {
   readonly name?: string | null | undefined;
   readonly user_status?: UserStatus | undefined;
   readonly status?: UserStatus | undefined;
-  readonly org_id: string;
-  readonly org_name: string;
-  readonly org_slug: string;
-  readonly org_plan: Plan;
-  readonly org_role: OrgRole;
-  readonly session_id: string;
-  readonly family_id: string;
+  readonly org_id: string | null;
+  readonly org_name: string | null;
+  readonly org_slug: string | null;
+  readonly org_plan: Plan | null;
+  readonly role?: OrgRole | null | undefined;
+  readonly org_role?: OrgRole | null | undefined;
+  readonly session_id: string | null;
+  readonly family_id: string | null;
 }
 
 interface RotateSessionRow {
@@ -69,6 +79,10 @@ interface CheckSessionRow {
   readonly is_active?: boolean | undefined;
 }
 
+export interface PgAuthStoreOptions {
+  readonly now?: (() => Date) | undefined;
+}
+
 function toDate(value: Date | string): Date {
   return value instanceof Date ? value : new Date(value);
 }
@@ -79,9 +93,11 @@ function toDate(value: Date | string): Date {
  */
 export class PgAuthStore implements AuthStore {
   private readonly pool: PoolLike;
+  private readonly now: () => Date;
 
-  public constructor(pool: PoolLike) {
+  public constructor(pool: PoolLike, options: PgAuthStoreOptions = {}) {
     this.pool = pool;
+    this.now = options.now ?? (() => new Date());
   }
 
   public async countRecentOtps(
@@ -89,10 +105,11 @@ export class PgAuthStore implements AuthStore {
     ip: string | null,
     windowSeconds: number
   ): Promise<OtpCountResult> {
+    const sinceIso = new Date(this.now().getTime() - windowSeconds * 1000).toISOString();
     return withOrgTx(this.pool, { userId: null, orgId: null }, async (client) => {
       const res = await client.query<CountRecentOtpsRow>(
         "SELECT * FROM noesis_patchwire_auth_count_recent_otps($1, $2, $3)",
-        [normalizeEmail(email), ip, windowSeconds]
+        [normalizeEmail(email), ip, sinceIso]
       );
       const row = res.rows[0];
       return {
@@ -105,7 +122,7 @@ export class PgAuthStore implements AuthStore {
   public async createOtp(input: CreateOtpInput): Promise<{ otpId: string }> {
     return withOrgTx(this.pool, { userId: null, orgId: null }, async (client) => {
       const res = await client.query<CreateOtpRow>(
-        "SELECT * FROM noesis_patchwire_auth_create_otp($1, $2, $3, $4)",
+        "SELECT noesis_patchwire_auth_create_otp($1, $2, $3, $4) AS otp_id",
         [
           normalizeEmail(input.email),
           input.codeHash,
@@ -123,10 +140,11 @@ export class PgAuthStore implements AuthStore {
   }
 
   public async getLatestOtp(email: string): Promise<OtpRecord | null> {
+    const normalized = normalizeEmail(email);
     return withOrgTx(this.pool, { userId: null, orgId: null }, async (client) => {
       const res = await client.query<GetLatestOtpRow>(
         "SELECT * FROM noesis_patchwire_auth_get_latest_otp($1)",
-        [normalizeEmail(email)]
+        [normalized]
       );
       const row = res.rows[0];
       if (!row) {
@@ -134,12 +152,12 @@ export class PgAuthStore implements AuthStore {
       }
       return {
         id: row.id,
-        email: row.email,
+        email: row.email ?? normalized,
         codeHash: row.code_hash,
         attempts: Number(row.attempts),
         expiresAt: toDate(row.expires_at),
         consumedAt: row.consumed_at === null ? null : toDate(row.consumed_at),
-        createdAt: toDate(row.created_at)
+        createdAt: row.created_at ? toDate(row.created_at) : this.now()
       };
     });
   }
@@ -147,7 +165,7 @@ export class PgAuthStore implements AuthStore {
   public async incrementOtpAttempts(otpId: string): Promise<{ attempts: number }> {
     return withOrgTx(this.pool, { userId: null, orgId: null }, async (client) => {
       const res = await client.query<IncrementOtpAttemptsRow>(
-        "SELECT * FROM noesis_patchwire_auth_increment_otp_attempts($1)",
+        "SELECT noesis_patchwire_auth_increment_otp_attempts($1) AS attempts",
         [otpId]
       );
       const row = res.rows[0];
@@ -160,25 +178,37 @@ export class PgAuthStore implements AuthStore {
   public async consumeOtpAndLogin(
     input: ConsumeOtpAndLoginInput
   ): Promise<ConsumeOtpAndLoginResult | null> {
+    const normalized = normalizeEmail(input.email);
     return withOrgTx(this.pool, { userId: null, orgId: null }, async (client) => {
       const res = await client.query<ConsumeOtpAndLoginRow>(
         "SELECT * FROM noesis_patchwire_auth_consume_otp_and_login($1, $2, $3, $4, $5, $6)",
         [
           input.otpId,
-          normalizeEmail(input.email),
+          normalized,
           input.refreshHash,
-          input.refreshExpiresAt.toISOString(),
           input.userAgent,
-          input.ip
+          input.ip,
+          input.refreshExpiresAt.toISOString()
         ]
       );
       const row = res.rows[0];
-      if (!row) {
+      const role = row?.role ?? row?.org_role ?? null;
+      const userStatus: UserStatus = row?.user_status ?? row?.status ?? "active";
+      if (
+        !row ||
+        userStatus !== "active" ||
+        !row.org_id ||
+        !row.org_name ||
+        !row.org_slug ||
+        !row.org_plan ||
+        !role ||
+        !row.session_id ||
+        !row.family_id
+      ) {
         return null;
       }
-      const userEmail = row.user_email ?? row.email ?? normalizeEmail(input.email);
+      const userEmail = row.user_email ?? row.email ?? normalized;
       const userName = row.user_name ?? row.name ?? null;
-      const userStatus: UserStatus = row.user_status ?? row.status ?? "active";
       return {
         user: {
           id: row.user_id,
@@ -191,7 +221,7 @@ export class PgAuthStore implements AuthStore {
           name: row.org_name,
           slug: row.org_slug,
           plan: row.org_plan,
-          role: row.org_role
+          role
         },
         sessionId: row.session_id,
         familyId: row.family_id
@@ -206,9 +236,9 @@ export class PgAuthStore implements AuthStore {
         [
           input.refreshHash,
           input.newRefreshHash,
-          input.newExpiresAt.toISOString(),
           input.userAgent,
-          input.ip
+          input.ip,
+          input.newExpiresAt.toISOString()
         ]
       );
       const row = res.rows[0];
@@ -217,7 +247,12 @@ export class PgAuthStore implements AuthStore {
       }
 
       const status = row.outcome ?? row.status;
-      if (status === "reuse_detected" && row.family_id && row.user_id && row.org_id) {
+      if (
+        (status === "reused" || status === "reuse_detected") &&
+        row.family_id &&
+        row.user_id &&
+        row.org_id
+      ) {
         return {
           status: "reuse_detected",
           familyId: row.family_id,
@@ -227,7 +262,7 @@ export class PgAuthStore implements AuthStore {
       }
 
       if (
-        status === "rotated" &&
+        (status === "ok" || status === "rotated") &&
         row.session_id &&
         row.family_id &&
         row.user_id &&
@@ -269,7 +304,7 @@ export class PgAuthStore implements AuthStore {
   ): Promise<boolean> {
     return withOrgTx(this.pool, { userId, orgId }, async (client) => {
       const res = await client.query<CheckSessionRow>(
-        "SELECT * FROM noesis_patchwire_auth_check_session($1, $2, $3)",
+        "SELECT noesis_patchwire_auth_check_session($1, $2, $3) AS active",
         [sessionId, userId, orgId]
       );
       const row = res.rows[0];
@@ -278,6 +313,12 @@ export class PgAuthStore implements AuthStore {
   }
 
   public async recordAudit(event: AuditLogInput): Promise<void> {
+    // Auth RPCs already insert these audit events atomically inside SECURITY DEFINER
+    // routines; direct INSERT with org_id = null would also fail noesis_app RLS.
+    if (event.orgId === null || RPC_LOGGED_AUTH_ACTIONS.has(event.action)) {
+      return;
+    }
+
     await withOrgTx(
       this.pool,
       { userId: event.actorUserId, orgId: event.orgId },

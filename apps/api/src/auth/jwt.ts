@@ -1,4 +1,4 @@
-import { SignJWT, importPKCS8, importSPKI, jwtVerify } from "jose";
+import { SignJWT, importPKCS8, importSPKI, jwtVerify, type CryptoKey } from "jose";
 import { z } from "zod";
 import type { SessionClaims } from "@patchwire/shared";
 
@@ -13,15 +13,22 @@ const sessionClaimsSchema = z.object({
   exp: z.number().int().optional()
 });
 
+export interface SignAccessTokenOptions {
+  readonly now?: Date | undefined;
+}
+
 /**
  * Signs a 15-minute EdDSA (Ed25519) access JWT carrying `sub`, `org`, `role`, and `sid`.
  */
 export async function signAccessToken(
   claims: Omit<SessionClaims, "iat" | "exp">,
-  privateKeyPem: string
+  privateKey: string | CryptoKey,
+  options: SignAccessTokenOptions = {}
 ): Promise<{ token: string; expiresAt: string }> {
-  const privateKey = await importPKCS8(privateKeyPem, "EdDSA");
-  const nowSec = Math.floor(Date.now() / 1000);
+  const signingKey =
+    typeof privateKey === "string" ? await importPKCS8(privateKey, "EdDSA") : privateKey;
+  const nowDate = options.now ?? new Date();
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
   const expSec = nowSec + ACCESS_TOKEN_TTL_SECONDS;
 
   const token = await new SignJWT({
@@ -33,7 +40,7 @@ export async function signAccessToken(
     .setSubject(claims.sub)
     .setIssuedAt(nowSec)
     .setExpirationTime(expSec)
-    .sign(privateKey);
+    .sign(signingKey);
 
   return {
     token,
@@ -47,10 +54,11 @@ export async function signAccessToken(
  */
 export async function verifyAccessToken(
   token: string,
-  publicKeyPem: string
+  publicKey: string | CryptoKey
 ): Promise<SessionClaims> {
-  const publicKey = await importSPKI(publicKeyPem, "EdDSA");
-  const { payload } = await jwtVerify(token, publicKey, {
+  const verifyingKey =
+    typeof publicKey === "string" ? await importSPKI(publicKey, "EdDSA") : publicKey;
+  const { payload } = await jwtVerify(token, verifyingKey, {
     algorithms: ["EdDSA"]
   });
 

@@ -6,7 +6,7 @@ import { exportSPKI, generateKeyPair, SignJWT } from "jose";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ORG_ROLE_RANK, type OrgRole, type SessionClaims } from "@patchwire/shared";
 import { verifyAccessToken } from "../../apps/api/src/auth/jwt.js";
-import { createAuthMiddleware, requireRole } from "../../apps/api/src/auth/middleware.js";
+import { createAuthMiddleware } from "../../apps/api/src/auth/middleware.js";
 
 function toBase64Url(input: Buffer | string): string {
   const buf = typeof input === "string" ? Buffer.from(input, "utf8") : input;
@@ -31,7 +31,6 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
   let server: Server;
   let baseUrl = "";
   let privateKey: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
-  let publicKey: Awaited<ReturnType<typeof generateKeyPair>>["publicKey"];
   let publicKeyPem = "";
   let publicKeyDer: Buffer = Buffer.alloc(0);
   const revokedSids = new Set<string>();
@@ -58,36 +57,38 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
   beforeAll(async () => {
     const pair = await generateKeyPair("EdDSA", { crv: "Ed25519" });
     privateKey = pair.privateKey;
-    publicKey = pair.publicKey;
-    publicKeyPem = await exportSPKI(publicKey);
+    publicKeyPem = await exportSPKI(pair.publicKey);
     publicKeyDer = createPublicKey(publicKeyPem).export({ format: "der", type: "spki" });
+
+    const auth = createAuthMiddleware({
+      publicKeyPem,
+      authStore: {
+        isSessionActive: async (sid: string) => !revokedSids.has(sid)
+      }
+    });
 
     const app = express();
     app.use(express.json());
-    app.use(
-      createAuthMiddleware({
-        publicKey,
-        isSessionActive: async (sid: string) => !revokedSids.has(sid)
-      })
-    );
+    app.use(auth.requireAuth);
+    app.use(auth.requireCsrf);
 
     const roles: readonly OrgRole[] = ["viewer", "member", "admin", "owner"];
     for (const role of roles) {
-      app.get(`/rbac/${role}`, requireRole(role), (_req, res) => {
+      app.get(`/rbac/${role}`, auth.requireRole(role), (_req, res) => {
         res.status(200).json({ ok: true, required: role });
       });
     }
 
-    app.get("/csrf/read", requireRole("viewer"), (_req, res) => {
+    app.get("/csrf/read", auth.requireRole("viewer"), (_req, res) => {
       res.status(200).json({ method: "GET" });
     });
-    app.post("/csrf/write", requireRole("member"), (_req, res) => {
+    app.post("/csrf/write", auth.requireRole("member"), (_req, res) => {
       res.status(200).json({ method: "POST" });
     });
-    app.patch("/csrf/write", requireRole("member"), (_req, res) => {
+    app.patch("/csrf/write", auth.requireRole("member"), (_req, res) => {
       res.status(200).json({ method: "PATCH" });
     });
-    app.delete("/csrf/write", requireRole("member"), (_req, res) => {
+    app.delete("/csrf/write", auth.requireRole("member"), (_req, res) => {
       res.status(200).json({ method: "DELETE" });
     });
 
@@ -196,7 +197,7 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
   describe("JWT verification & algorithm-confusion attacks", () => {
     it("accepts a valid EdDSA access token", async () => {
       const token = await mintAccessJwt("admin");
-      const claims = await verifyAccessToken(token, publicKey);
+      const claims = await verifyAccessToken(token, publicKeyPem);
       expect(claims.role).toBe("admin");
       expect(claims.sub).toBeTruthy();
       expect(claims.org).toBeTruthy();
@@ -214,7 +215,7 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
         exp: nowSec + 900
       });
 
-      await expect(verifyAccessToken(forgedNone, publicKey)).rejects.toThrow();
+      await expect(verifyAccessToken(forgedNone, publicKeyPem)).rejects.toThrow();
 
       const res = await fetch(`${baseUrl}/rbac/viewer`, {
         headers: {
@@ -238,8 +239,8 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
       const forgedPem = forgeHs256WithPublicKey(claims, publicKeyPem);
       const forgedDer = forgeHs256WithPublicKey(claims, publicKeyDer);
 
-      await expect(verifyAccessToken(forgedPem, publicKey)).rejects.toThrow();
-      await expect(verifyAccessToken(forgedDer, publicKey)).rejects.toThrow();
+      await expect(verifyAccessToken(forgedPem, publicKeyPem)).rejects.toThrow();
+      await expect(verifyAccessToken(forgedDer, publicKeyPem)).rejects.toThrow();
 
       for (const forged of [forgedPem, forgedDer]) {
         const res = await fetch(`${baseUrl}/rbac/viewer`, {
@@ -253,7 +254,7 @@ describe("Phase 1 RBAC, CSRF, and JWT Algorithm-Confusion Guards", () => {
 
     it("rejects expired EdDSA JWTs", async () => {
       const expiredToken = await mintAccessJwt("owner", { expOffsetSec: -60 });
-      await expect(verifyAccessToken(expiredToken, publicKey)).rejects.toThrow();
+      await expect(verifyAccessToken(expiredToken, publicKeyPem)).rejects.toThrow();
 
       const res = await fetch(`${baseUrl}/rbac/viewer`, {
         headers: {

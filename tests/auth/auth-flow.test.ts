@@ -1,247 +1,13 @@
 import { createServer, type Server } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { decodeProtectedHeader, generateKeyPair, jwtVerify } from "jose";
-import type { PoolClient } from "pg";
+import { decodeProtectedHeader, exportPKCS8, exportSPKI, generateKeyPair, jwtVerify } from "jose";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type {
-  AuditAction,
-  AuthSessionOrg,
-  AuthSessionUser,
-  AuthVerifyResult,
-  OtpRequestResult,
-  SessionClaims
-} from "@patchwire/shared";
+import type { AuthVerifyResult, OtpRequestResult, SessionClaims } from "@patchwire/shared";
 import { createApp } from "../../apps/api/src/app.js";
-import { withOrgTx } from "../../apps/api/src/db/tx.js";
-
-interface OtpRecord {
-  id: string;
-  email: string;
-  purpose: string;
-  codeHash: string;
-  attempts: number;
-  ip: string | null;
-  expiresAt: Date;
-  consumedAt: Date | null;
-  createdAt: Date;
-}
-
-interface SessionRecord {
-  id: string;
-  userId: string;
-  orgId: string;
-  familyId: string;
-  rotatedFrom: string | null;
-  refreshHash: string;
-  userAgent: string | null;
-  ip: string | null;
-  expiresAt: Date;
-  revokedAt: Date | null;
-  createdAt: Date;
-}
-
-interface AuditRecord {
-  orgId: string | null;
-  actorUserId: string | null;
-  action: AuditAction;
-  targetType: string | null;
-  targetId: string | null;
-  meta: Record<string, unknown>;
-  createdAt: Date;
-}
-
-class InMemoryAuthStore {
-  readonly users = new Map<string, AuthSessionUser>();
-  readonly lastLoginByUserId = new Map<string, Date>();
-  readonly orgs = new Map<string, Omit<AuthSessionOrg, "role">>();
-  readonly memberships: Array<{ orgId: string; userId: string; role: AuthSessionOrg["role"] }> = [];
-  readonly otps: OtpRecord[] = [];
-  readonly sessions = new Map<string, SessionRecord>();
-  readonly auditLogs: AuditRecord[] = [];
-
-  async countOtpRequestsByEmail(email: string, since: Date): Promise<number> {
-    const normalized = email.trim().toLowerCase();
-    return this.otps.filter((o) => o.email === normalized && o.createdAt >= since).length;
-  }
-
-  async countOtpRequestsByIp(ip: string, since: Date): Promise<number> {
-    return this.otps.filter((o) => o.ip === ip && o.createdAt >= since).length;
-  }
-
-  async createOtp(input: {
-    email: string;
-    purpose: string;
-    codeHash: string;
-    ip: string | null;
-    expiresAt: Date;
-    createdAt: Date;
-  }): Promise<{ id: string }> {
-    const id = randomUUID();
-    this.otps.push({
-      id,
-      email: input.email.trim().toLowerCase(),
-      purpose: input.purpose,
-      codeHash: input.codeHash,
-      attempts: 0,
-      ip: input.ip,
-      expiresAt: input.expiresAt,
-      consumedAt: null,
-      createdAt: input.createdAt
-    });
-    return { id };
-  }
-
-  async findLatestOtp(email: string, purpose: string): Promise<OtpRecord | null> {
-    const normalized = email.trim().toLowerCase();
-    const matches = this.otps
-      .filter((o) => o.email === normalized && o.purpose === purpose)
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    return matches[0] ?? null;
-  }
-
-  async incrementOtpAttempts(id: string): Promise<number> {
-    const otp = this.otps.find((o) => o.id === id);
-    if (!otp) throw new Error(`OTP not found: ${id}`);
-    otp.attempts += 1;
-    return otp.attempts;
-  }
-
-  async consumeOtp(id: string, consumedAt: Date): Promise<void> {
-    const otp = this.otps.find((o) => o.id === id);
-    if (!otp) throw new Error(`OTP not found: ${id}`);
-    otp.consumedAt = consumedAt;
-  }
-
-  async findUserByEmail(email: string): Promise<AuthSessionUser | null> {
-    const normalized = email.trim().toLowerCase();
-    for (const user of this.users.values()) {
-      if (user.email === normalized) {
-        return user;
-      }
-    }
-    return null;
-  }
-
-  async createUserWithDefaultOrg(input: {
-    email: string;
-    now: Date;
-  }): Promise<{ user: AuthSessionUser; org: AuthSessionOrg }> {
-    const normalized = input.email.trim().toLowerCase();
-    const userId = randomUUID();
-    const user: AuthSessionUser = {
-      id: userId,
-      email: normalized,
-      name: null,
-      status: "active"
-    };
-    this.users.set(userId, user);
-
-    const orgId = randomUUID();
-    const localPart = normalized.split("@")[0] ?? "workspace";
-    const orgBase = {
-      id: orgId,
-      name: `${localPart}'s Org`,
-      slug: `org-${orgId.slice(0, 8)}`,
-      plan: "free" as const
-    };
-    this.orgs.set(orgId, orgBase);
-    this.memberships.push({ orgId, userId, role: "owner" });
-
-    return {
-      user,
-      org: { ...orgBase, role: "owner" }
-    };
-  }
-
-  async getUserPrimaryOrg(userId: string): Promise<AuthSessionOrg | null> {
-    const membership = this.memberships.find((m) => m.userId === userId);
-    if (!membership) return null;
-    const org = this.orgs.get(membership.orgId);
-    if (!org) return null;
-    return { ...org, role: membership.role };
-  }
-
-  async updateUserLastLogin(userId: string, at: Date): Promise<void> {
-    this.lastLoginByUserId.set(userId, at);
-  }
-
-  async createSession(input: {
-    userId: string;
-    orgId: string;
-    familyId: string;
-    rotatedFrom: string | null;
-    refreshHash: string;
-    userAgent: string | null;
-    ip: string | null;
-    expiresAt: Date;
-    createdAt: Date;
-  }): Promise<SessionRecord> {
-    const session: SessionRecord = {
-      id: randomUUID(),
-      userId: input.userId,
-      orgId: input.orgId,
-      familyId: input.familyId,
-      rotatedFrom: input.rotatedFrom,
-      refreshHash: input.refreshHash,
-      userAgent: input.userAgent,
-      ip: input.ip,
-      expiresAt: input.expiresAt,
-      revokedAt: null,
-      createdAt: input.createdAt
-    };
-    this.sessions.set(session.id, session);
-    return session;
-  }
-
-  async findSessionByRefreshHash(refreshHash: string): Promise<SessionRecord | null> {
-    for (const session of this.sessions.values()) {
-      if (session.refreshHash === refreshHash) {
-        return session;
-      }
-    }
-    return null;
-  }
-
-  async findSessionById(id: string): Promise<SessionRecord | null> {
-    return this.sessions.get(id) ?? null;
-  }
-
-  async revokeSession(id: string, revokedAt: Date): Promise<void> {
-    const session = this.sessions.get(id);
-    if (session && session.revokedAt === null) {
-      session.revokedAt = revokedAt;
-    }
-  }
-
-  async revokeSessionFamily(familyId: string, revokedAt: Date): Promise<void> {
-    for (const session of this.sessions.values()) {
-      if (session.familyId === familyId && session.revokedAt === null) {
-        session.revokedAt = revokedAt;
-      }
-    }
-  }
-
-  async writeAuditLog(entry: {
-    orgId: string | null;
-    actorUserId: string | null;
-    action: AuditAction;
-    targetType?: string | null;
-    targetId?: string | null;
-    meta?: Record<string, unknown>;
-    createdAt?: Date;
-  }): Promise<void> {
-    this.auditLogs.push({
-      orgId: entry.orgId,
-      actorUserId: entry.actorUserId,
-      action: entry.action,
-      targetType: entry.targetType ?? null,
-      targetId: entry.targetId ?? null,
-      meta: entry.meta ?? {},
-      createdAt: entry.createdAt ?? new Date()
-    });
-  }
-}
+import { InMemoryAuthStore } from "../../apps/api/src/auth/store.js";
+import type { ApiConfig } from "../../apps/api/src/config.js";
+import { withOrgTx, type PoolClientLike } from "../../apps/api/src/db/tx.js";
 
 interface ParsedCookie {
   name: string;
@@ -276,15 +42,15 @@ describe("withOrgTx transaction context helper", () => {
     const recorded: Array<{ sql: string; params: readonly unknown[] | undefined }> = [];
     let releaseCount = 0;
 
-    const fakeClient = {
-      query: async (sql: string, params?: readonly unknown[]) => {
+    const fakeClient: PoolClientLike = {
+      query: async <Row = Record<string, unknown>>(sql: string, params?: unknown[]) => {
         recorded.push({ sql: sql.trim(), params });
-        return { rows: [{ ok: true }], rowCount: 1 };
+        return { rows: [{ ok: true }] as unknown as readonly Row[], rowCount: 1 };
       },
       release: () => {
         releaseCount += 1;
       }
-    } as unknown as PoolClient;
+    };
 
     const fakePool = {
       connect: async () => fakeClient
@@ -321,15 +87,15 @@ describe("withOrgTx transaction context helper", () => {
     const recorded: string[] = [];
     let releaseCount = 0;
 
-    const fakeClient = {
-      query: async (sql: string) => {
+    const fakeClient: PoolClientLike = {
+      query: async <Row = Record<string, unknown>>(sql: string) => {
         recorded.push(sql.trim().toUpperCase());
-        return { rows: [], rowCount: 0 };
+        return { rows: [] as readonly Row[], rowCount: 0 };
       },
       release: () => {
         releaseCount += 1;
       }
-    } as unknown as PoolClient;
+    };
 
     const fakePool = {
       connect: async () => fakeClient
@@ -349,37 +115,55 @@ describe("withOrgTx transaction context helper", () => {
 });
 
 describe("Phase 1 Email OTP & Session Auth Flow", () => {
-  let server: Server;
+  let server: Server | undefined;
   let baseUrl = "";
   let store: InMemoryAuthStore;
   let sentEmails: Array<{ to: string; code: string }>;
   let currentTimeMs: number;
   let jwtPublicKey: Awaited<ReturnType<typeof generateKeyPair>>["publicKey"];
-  let jwtPrivateKey: Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
+  let jwtPrivateKeyPem = "";
+  let jwtPublicKeyPem = "";
 
   beforeEach(async () => {
-    store = new InMemoryAuthStore();
+    currentTimeMs = Date.now();
+    store = new InMemoryAuthStore({ now: () => new Date(currentTimeMs) });
     sentEmails = [];
-    currentTimeMs = Date.UTC(2026, 11, 7, 12, 0, 0);
 
-    const keys = await generateKeyPair("EdDSA", { crv: "Ed25519" });
-    jwtPrivateKey = keys.privateKey;
+    const keys = await generateKeyPair("EdDSA", { crv: "Ed25519", extractable: true });
     jwtPublicKey = keys.publicKey;
+    jwtPrivateKeyPem = await exportPKCS8(keys.privateKey);
+    jwtPublicKeyPem = await exportSPKI(keys.publicKey);
+
+    const config: ApiConfig = {
+      nodeEnv: "test",
+      apiPort: 0,
+      webOrigin: "http://localhost:5173",
+      databaseUrl: "postgresql://noesis_app:test@127.0.0.1:54322/postgres",
+      otpPepper: "test-pepper-secret-0123456789abcdef",
+      jwtPrivateKey: jwtPrivateKeyPem,
+      jwtPublicKey: jwtPublicKeyPem,
+      smtp: {
+        host: "smtp.example.test",
+        port: 587,
+        user: "test-user",
+        pass: "test-pass",
+        from: "Patchwire <no-reply@example.test>"
+      }
+    };
 
     const app = createApp({
+      config,
       authStore: store,
       mailer: {
-        sendOtp: async (to: string, code: string) => {
-          sentEmails.push({ to, code });
+        sendMail: async ({ to, text }) => {
+          const match = /\b(\d{6})\b/.exec(text);
+          if (!match?.[1]) {
+            throw new Error(`Expected 6-digit OTP code in email text: ${text}`);
+          }
+          sentEmails.push({ to, code: match[1] });
         }
       },
-      now: () => new Date(currentTimeMs),
-      config: {
-        otpPepper: "test-pepper-secret-0123456789abcdef",
-        jwtPrivateKey,
-        jwtPublicKey,
-        cookieSecure: true
-      }
+      now: () => new Date(currentTimeMs)
     });
 
     server = createServer(app);
@@ -391,8 +175,11 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
   });
 
   afterEach(async () => {
+    const activeServer = server;
+    server = undefined;
+    if (!activeServer) return;
     await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
+      activeServer.close((err) => (err ? reject(err) : resolve()));
     });
   });
 
@@ -423,19 +210,16 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
     expect(sentEmails[0]?.to).toBe("alice+test@example.com");
     expect(sentEmails[0]?.code).toMatch(/^\d{6}$/);
 
-    const otpRecord = await store.findLatestOtp("alice+test@example.com", "login");
+    const otpRecord = await store.getLatestOtp("alice+test@example.com");
     expect(otpRecord).not.toBeNull();
     expect(otpRecord?.codeHash).not.toBe(sentEmails[0]?.code);
     expect(otpRecord?.expiresAt.getTime()).toBe(currentTimeMs + 10 * 60 * 1000);
 
-    expect(store.auditLogs.some((a) => a.action === "auth.otp.sent")).toBe(true);
+    expect(store.getAuditEvents().some((a) => a.action === "auth.otp.sent")).toBe(true);
   });
 
   it("returns identical status and JSON body for existing and unknown emails (no user enumeration)", async () => {
-    await store.createUserWithDefaultOrg({
-      email: "existing@example.com",
-      now: new Date(currentTimeMs)
-    });
+    store.seedUser({ email: "existing@example.com" });
 
     const existingRes = await requestOtp("existing@example.com");
     const unknownRes = await requestOtp("unknown@example.com");
@@ -539,8 +323,7 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
     expect(header.alg).toBe("EdDSA");
 
     const verified = await jwtVerify(jwt, jwtPublicKey, {
-      algorithms: ["EdDSA"],
-      currentDate: new Date(currentTimeMs)
+      algorithms: ["EdDSA"]
     });
     const claims = verified.payload as unknown as SessionClaims;
     expect(claims.sub).toBe(body.user.id);
@@ -585,8 +368,7 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
     const rotatedHeader = decodeProtectedHeader(rotatedAccess);
     expect(rotatedHeader.alg).toBe("EdDSA");
     const verifiedRotated = await jwtVerify(rotatedAccess, jwtPublicKey, {
-      algorithms: ["EdDSA"],
-      currentDate: new Date(currentTimeMs)
+      algorithms: ["EdDSA"]
     });
     const rotatedClaims = verifiedRotated.payload as unknown as SessionClaims;
     expect(rotatedClaims.sub).toBeTruthy();
@@ -603,7 +385,9 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
       }
     });
     expect(reuseRes.status).toBe(401);
-    expect(store.auditLogs.some((a) => a.action === "auth.session.reuse_detected")).toBe(true);
+    expect(store.getAuditEvents().some((a) => a.action === "auth.session.reuse_detected")).toBe(
+      true
+    );
 
     // 3. Subsequent use of the latest rotatedRefresh from the compromised family must ALSO fail
     const latestAfterReuse = await fetch(`${baseUrl}/auth/refresh`, {
@@ -657,7 +441,7 @@ describe("Phase 1 Email OTP & Session Auth Flow", () => {
       }
     });
     expect([200, 204]).toContain(logoutRes.status);
-    expect(store.auditLogs.some((a) => a.action === "auth.session.logged_out")).toBe(true);
+    expect(store.getAuditEvents().some((a) => a.action === "auth.session.logged_out")).toBe(true);
 
     const refreshAfterLogout = await fetch(`${baseUrl}/auth/refresh`, {
       method: "POST",

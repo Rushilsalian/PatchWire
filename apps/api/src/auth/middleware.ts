@@ -1,4 +1,5 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
+import type { CryptoKey } from "jose";
 import { hasMinimumRole, type OrgRole, type OrgTxContext, type SessionClaims } from "@patchwire/shared";
 import { verifyAccessToken } from "./jwt.js";
 import {
@@ -20,7 +21,7 @@ export interface AuthenticatedRequest extends Request {
 }
 
 export interface AuthMiddlewareDeps {
-  readonly publicKeyPem: string;
+  readonly publicKeyPem: string | CryptoKey;
   readonly authStore: Pick<AuthStore, "isSessionActive">;
 }
 

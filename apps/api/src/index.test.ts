@@ -396,6 +396,7 @@ describe("@patchwire/api", () => {
   describe("PgAuthStore", () => {
     it("executes all Postgres auth functions inside withOrgTx", async () => {
       const calls: Array<{ sql: string; values: unknown[] | undefined }> = [];
+      const fixedNow = new Date("2026-12-07T06:00:00.000Z");
 
       const fakePool: PoolLike = {
         async connect() {
@@ -413,12 +414,10 @@ describe("@patchwire/api", () => {
                   rows: [
                     {
                       id: "otp-uuid",
-                      email: "user@example.com",
                       code_hash: "hash",
                       attempts: 1,
-                      expires_at: new Date("2026-12-07T06:00:00Z"),
-                      consumed_at: null,
-                      created_at: new Date("2026-12-07T05:50:00Z")
+                      expires_at: new Date("2026-12-07T06:10:00Z"),
+                      consumed_at: null
                     }
                   ] as unknown as Row[]
                 };
@@ -433,12 +432,12 @@ describe("@patchwire/api", () => {
                       user_id: "u1",
                       email: "user@example.com",
                       name: null,
-                      status: "active",
+                      user_status: "active",
                       org_id: "o1",
                       org_name: "Org 1",
                       org_slug: "org-1",
                       org_plan: "free",
-                      org_role: "owner",
+                      role: "owner",
                       session_id: "s1",
                       family_id: "f1"
                     }
@@ -449,7 +448,7 @@ describe("@patchwire/api", () => {
                 return {
                   rows: [
                     {
-                      outcome: "rotated",
+                      outcome: "ok",
                       session_id: "s2",
                       family_id: "f1",
                       user_id: "u1",
@@ -469,20 +468,30 @@ describe("@patchwire/api", () => {
         }
       };
 
-      const pgStore = new PgAuthStore(fakePool);
+      const pgStore = new PgAuthStore(fakePool, { now: () => fixedNow });
       const counts = await pgStore.countRecentOtps("User@Example.com", "127.0.0.1", 3600);
       expect(counts).toEqual({ emailCount: 2, ipCount: 4 });
+      const countCall = calls.find((c) =>
+        c.sql.includes("noesis_patchwire_auth_count_recent_otps($1, $2, $3)")
+      );
+      expect(countCall?.values).toEqual([
+        "user@example.com",
+        "127.0.0.1",
+        "2026-12-07T05:00:00.000Z"
+      ]);
 
       const created = await pgStore.createOtp({
         email: "User@Example.com",
         codeHash: "hash",
         ip: "127.0.0.1",
-        expiresAt: new Date("2026-12-07T06:00:00Z")
+        expiresAt: new Date("2026-12-07T06:10:00Z")
       });
       expect(created).toEqual({ otpId: "otp-uuid" });
 
       const latest = await pgStore.getLatestOtp("User@Example.com");
       expect(latest?.id).toBe("otp-uuid");
+      expect(latest?.email).toBe("user@example.com");
+      expect(latest?.createdAt).toEqual(fixedNow);
 
       expect(await pgStore.incrementOtpAttempts("otp-uuid")).toEqual({ attempts: 2 });
 
@@ -490,23 +499,47 @@ describe("@patchwire/api", () => {
         otpId: "otp-uuid",
         email: "User@Example.com",
         refreshHash: "rh",
-        refreshExpiresAt: new Date("2027-01-06T00:00:00Z"),
+        refreshExpiresAt: new Date("2027-01-06T00:00:00.000Z"),
         userAgent: "vitest",
         ip: "127.0.0.1"
       });
       expect(login?.sessionId).toBe("s1");
+      expect(login?.org.role).toBe("owner");
+      const loginCall = calls.find((c) =>
+        c.sql.includes("noesis_patchwire_auth_consume_otp_and_login($1, $2, $3, $4, $5, $6)")
+      );
+      expect(loginCall?.values).toEqual([
+        "otp-uuid",
+        "user@example.com",
+        "rh",
+        "vitest",
+        "127.0.0.1",
+        "2027-01-06T00:00:00.000Z"
+      ]);
 
       const rotated = await pgStore.rotateSession({
         refreshHash: "rh",
         newRefreshHash: "rh2",
-        newExpiresAt: new Date("2027-01-06T00:00:00Z"),
+        newExpiresAt: new Date("2027-01-06T00:00:00.000Z"),
         userAgent: "vitest",
         ip: "127.0.0.1"
       });
       expect(rotated.status).toBe("rotated");
+      const rotateCall = calls.find((c) =>
+        c.sql.includes("noesis_patchwire_auth_rotate_session($1, $2, $3, $4, $5)")
+      );
+      expect(rotateCall?.values).toEqual([
+        "rh",
+        "rh2",
+        "vitest",
+        "127.0.0.1",
+        "2027-01-06T00:00:00.000Z"
+      ]);
 
       expect(await pgStore.isSessionActive("s2", "u1", "o1")).toBe(true);
       await pgStore.revokeSessionFamily("s2", "u1", "o1");
+
+      // RPC-logged auth actions and null-org events do not issue direct INSERTs
       await pgStore.recordAudit({
         orgId: "o1",
         actorUserId: "u1",
@@ -515,35 +548,49 @@ describe("@patchwire/api", () => {
         targetId: "otp-uuid",
         meta: { deliveryStatus: "sent" }
       });
+      await pgStore.recordAudit({
+        orgId: null,
+        actorUserId: null,
+        action: "repo.updated",
+        targetType: "repo",
+        targetId: "r1",
+        meta: {}
+      });
+      expect(calls.some((c) => c.sql.includes("INSERT INTO noesis_patchwire_audit_log"))).toBe(
+        false
+      );
+
+      // Non-RPC org-scoped audit events execute direct INSERT inside withOrgTx
+      await pgStore.recordAudit({
+        orgId: "o1",
+        actorUserId: "u1",
+        action: "repo.updated",
+        targetType: "repo",
+        targetId: "r1",
+        meta: { enabled: true }
+      });
 
       const executedSql = calls.map((c) => c.sql);
       expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_count_recent_otps($1, $2, $3)"))
-      ).toBe(true);
-      expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_create_otp($1, $2, $3, $4)"))
+        executedSql.some((s) =>
+          s.includes("SELECT noesis_patchwire_auth_create_otp($1, $2, $3, $4) AS otp_id")
+        )
       ).toBe(true);
       expect(
         executedSql.some((s) => s.includes("noesis_patchwire_auth_get_latest_otp($1)"))
       ).toBe(true);
       expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_increment_otp_attempts($1)"))
-      ).toBe(true);
-      expect(
         executedSql.some((s) =>
-          s.includes("noesis_patchwire_auth_consume_otp_and_login($1, $2, $3, $4, $5, $6)")
-        )
-      ).toBe(true);
-      expect(
-        executedSql.some((s) =>
-          s.includes("noesis_patchwire_auth_rotate_session($1, $2, $3, $4, $5)")
+          s.includes("SELECT noesis_patchwire_auth_increment_otp_attempts($1) AS attempts")
         )
       ).toBe(true);
       expect(
         executedSql.some((s) => s.includes("noesis_patchwire_auth_revoke_family($1, $2, $3)"))
       ).toBe(true);
       expect(
-        executedSql.some((s) => s.includes("noesis_patchwire_auth_check_session($1, $2, $3)"))
+        executedSql.some((s) =>
+          s.includes("SELECT noesis_patchwire_auth_check_session($1, $2, $3) AS active")
+        )
       ).toBe(true);
       expect(executedSql.some((s) => s.includes("INSERT INTO noesis_patchwire_audit_log"))).toBe(
         true
