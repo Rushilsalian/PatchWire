@@ -83,6 +83,14 @@ export async function processDiffSpecJob(
       `Missing snapshot(s) for diff_spec job: from=${payload.fromSnapshotId}, to=${payload.toSnapshotId}`
     );
   }
+  if (
+    fromLoaded.snapshot.vendorId !== payload.vendorId ||
+    toLoaded.snapshot.vendorId !== payload.vendorId
+  ) {
+    throw new Error(
+      `Snapshot vendor mismatch for diff_spec job: expected ${payload.vendorId}`
+    );
+  }
 
   const [fromParsed, toParsed] = await Promise.all([
     parseUntrustedOpenApiSpec(fromLoaded.rawSpec),

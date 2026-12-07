@@ -58,7 +58,7 @@ describe("Phase 2 End-to-End Detection Path & Vendor API", () => {
     let currentEtag = '"v1"';
 
     const watcherDeps: SpecWatchDeps = {
-      cronSecret: "secret-123",
+      cronSecret: "secret-1234567890123456",
       resolveHostIps: async () => ["185.199.108.133"],
       fetchImpl: async () =>
         new Response(currentSpecText, {
@@ -105,7 +105,7 @@ describe("Phase 2 End-to-End Detection Path & Vendor API", () => {
     await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "secret-123" }
+        headers: { "x-patchwire-cron-secret": "secret-1234567890123456" }
       }),
       watcherDeps
     );
@@ -120,7 +120,7 @@ describe("Phase 2 End-to-End Detection Path & Vendor API", () => {
     await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "secret-123" }
+        headers: { "x-patchwire-cron-secret": "secret-1234567890123456" }
       }),
       watcherDeps
     );

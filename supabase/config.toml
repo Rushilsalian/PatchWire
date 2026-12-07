@@ -28,3 +28,6 @@ enabled = true
 [edge_runtime]
 enabled = true
 policy = "per_worker"
+
+[functions.spec-watch]
+verify_jwt = false

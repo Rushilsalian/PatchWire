@@ -112,6 +112,13 @@ describe("Phase 2 Semantic OpenAPI Differ & Untrusted Parser", () => {
       )
     ).rejects.toThrow(/External \$ref/);
 
+    await expect(
+      parseUntrustedOpenApiSpec(
+        { openapi: "3.0.3", paths: { a: { b: { c: {} } } } },
+        { maxDepth: 2 }
+      )
+    ).rejects.toThrow(/maximum nesting depth/);
+
     const withProto = '{"openapi":"3.0.3","info":{"title":"Proto","version":"1"},"__proto__":{"polluted":true},"paths":{"/x":{"get":{"responses":{"200":{"description":"ok"}}}}}}';
     const parsedProto = await parseUntrustedOpenApiSpec(withProto);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();

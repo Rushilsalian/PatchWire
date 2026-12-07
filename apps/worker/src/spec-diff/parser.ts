@@ -59,7 +59,15 @@ function assertSafeJsonObject(
   }
 }
 
-function toPlainClone(value: unknown, seen = new WeakSet<object>()): unknown {
+function toPlainClone(
+  value: unknown,
+  depth = 0,
+  maxDepth = DEFAULT_MAX_DEPTH,
+  seen = new WeakSet<object>()
+): unknown {
+  if (depth > maxDepth) {
+    throw new Error(`OpenAPI spec exceeded maximum nesting depth (${maxDepth})`);
+  }
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -69,7 +77,7 @@ function toPlainClone(value: unknown, seen = new WeakSet<object>()): unknown {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => toPlainClone(item, seen));
+      return value.map((item) => toPlainClone(item, depth + 1, maxDepth, seen));
     }
     const obj: Record<string, unknown> = {};
     const rec = value as Record<string, unknown>;
@@ -77,7 +85,7 @@ function toPlainClone(value: unknown, seen = new WeakSet<object>()): unknown {
       if (FORBIDDEN_KEYS.has(key)) {
         continue;
       }
-      obj[key] = toPlainClone(rec[key], seen);
+      obj[key] = toPlainClone(rec[key], depth + 1, maxDepth, seen);
     }
     return obj;
   } finally {
@@ -110,7 +118,7 @@ export async function parseUntrustedOpenApiSpec(
     }
     parsedRaw = JSON.parse(trimmed) as unknown;
   } else {
-    parsedRaw = toPlainClone(rawInput);
+    parsedRaw = toPlainClone(rawInput, 0, maxDepth);
   }
 
   if (parsedRaw === null || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
@@ -143,14 +151,14 @@ export async function parseUntrustedOpenApiSpec(
   const rawVersionLabel =
     infoObj && typeof infoObj.version === "string" ? infoObj.version : null;
 
-  const plainForParser = toPlainClone(sanitized) as OpenAPIDocument;
+  const plainForParser = toPlainClone(sanitized, 0, maxDepth) as OpenAPIDocument;
   const dereferenced = await dereference(plainForParser, {
     resolve: {
       external: false,
       file: false
     },
     dereference: {
-      circular: "ignore"
+      circular: true
     },
     timeoutMs
   });

@@ -21,6 +21,7 @@ const HTTP_METHODS = [
 ] as const;
 
 const MAX_SCHEMA_DEPTH = 6;
+const MAX_SCHEMA_COMPARISONS_PER_OP = 5000;
 
 type AnyRecord = Record<string, unknown>;
 
@@ -175,6 +176,7 @@ interface CompareSchemaContext {
   readonly direction: "request" | "response";
   readonly out: ClassifiedSpecChange[];
   readonly activePairs: WeakMap<object, WeakSet<object>>;
+  readonly budget: { comparisons: number };
 }
 
 function hasActivePair(
@@ -216,6 +218,10 @@ function compareSchemas(
   if (depth > MAX_SCHEMA_DEPTH) {
     return;
   }
+  if (ctx.budget.comparisons >= MAX_SCHEMA_COMPARISONS_PER_OP) {
+    return;
+  }
+  ctx.budget.comparisons += 1;
   if (hasActivePair(ctx.activePairs, fromSchema, toSchema)) {
     return;
   }
@@ -567,7 +573,8 @@ export function diffOpenApiSpecs(
             operationId,
             direction: "request",
             out: changes,
-            activePairs: new WeakMap()
+            activePairs: new WeakMap(),
+            budget: { comparisons: 0 }
           });
         }
       }
@@ -670,7 +677,8 @@ export function diffOpenApiSpecs(
           operationId,
           direction: "request",
           out: changes,
-          activePairs: new WeakMap()
+          activePairs: new WeakMap(),
+          budget: { comparisons: 0 }
         });
       }
 
@@ -686,7 +694,8 @@ export function diffOpenApiSpecs(
           operationId,
           direction: "response",
           out: changes,
-          activePairs: new WeakMap()
+          activePairs: new WeakMap(),
+          budget: { comparisons: 0 }
         });
       }
     }

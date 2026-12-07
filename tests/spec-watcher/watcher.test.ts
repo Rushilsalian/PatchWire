@@ -24,9 +24,35 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
   it("blocks unsafe protocols, private IPs, metadata endpoints, and unsafe redirects (SSRF)", async () => {
     expect(() => assertSafeVendorUrl("http://raw.githubusercontent.com/spec.json")).toThrow(/HTTPS/);
     expect(() => assertSafeVendorUrl("https://localhost/spec.json")).toThrow(/internal/);
+    expect(() => assertSafeVendorUrl("https://localhost./spec.json")).toThrow(/internal/);
+    expect(() => assertSafeVendorUrl("https://metadata.google.internal./computeMetadata")).toThrow(/internal/);
     expect(() => assertSafeVendorUrl("https://169.254.169.254/latest/meta-data")).toThrow(/IP literals/);
     expect(() => assertSafeVendorUrl("https://127.0.0.1:8443/spec.json")).toThrow(/port/);
     expect(() => assertSafeVendorUrl("https://user:pass@example.com/spec.json")).toThrow(/Credentials/);
+
+    await expect(
+      safeFetchWithLimits(
+        "https://ipv6-loopback.example.com/spec.json",
+        { method: "GET" },
+        {
+          maxBytes: 1024,
+          timeoutMs: 1000,
+          resolveHostIps: async () => ["0:0:0:0:0:0:0:1"]
+        }
+      )
+    ).rejects.toThrow(/Blocked SSRF target IP/);
+
+    await expect(
+      safeFetchWithLimits(
+        "https://ipv4-mapped.example.com/spec.json",
+        { method: "GET" },
+        {
+          maxBytes: 1024,
+          timeoutMs: 1000,
+          resolveHostIps: async () => ["::ffff:127.0.0.1"]
+        }
+      )
+    ).rejects.toThrow(/Blocked SSRF target IP/);
 
     await expect(
       safeFetchWithLimits(
@@ -94,7 +120,7 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
       </feed>`;
 
     const deps: SpecWatchDeps = {
-      cronSecret: "cron-secret-value",
+      cronSecret: "cron-secret-value-0123456789",
       maxSpecBytes: 1024 * 1024,
       fetchTimeoutMs: 5000,
       resolveHostIps: async () => ["185.199.108.133"],
@@ -112,7 +138,7 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
         }
         return new Response(specPayload, {
           status: 200,
-          headers: { etag: '"etag-v1"', "content-type": "application/json" }
+          headers: { etag: '"etag-v1"', "content-type": "text/html" }
         });
       },
       listDueVendors: async () => [vendor],
@@ -124,7 +150,8 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
         const found = snapshots.find((s) => s.contentHash === hash);
         return found ? { id: found.id } : null;
       },
-      uploadSnapshot: async (storagePath) => {
+      uploadSnapshot: async (storagePath, _content, contentType) => {
+        expect(contentType).toBe("application/json");
         uploadedPaths.push(storagePath);
       },
       insertSnapshot: async (input) => {
@@ -155,6 +182,13 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
       }
     };
 
+    // Empty/short cronSecret must fail closed (401)
+    const emptySecretRes = await handleSpecWatchRequest(
+      new Request("https://edge.local/spec-watch", { method: "POST" }),
+      { ...deps, cronSecret: "" }
+    );
+    expect(emptySecretRes.status).toBe(401);
+
     // Unauthorized cron request rejected
     const badAuth = await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", { method: "POST" }),
@@ -166,7 +200,7 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
     const r1 = await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "cron-secret-value" }
+        headers: { "x-patchwire-cron-secret": "cron-secret-value-0123456789" }
       }),
       deps
     );
@@ -182,7 +216,7 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
     const r2 = await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "cron-secret-value" }
+        headers: { "x-patchwire-cron-secret": "cron-secret-value-0123456789" }
       }),
       deps
     );
@@ -196,7 +230,7 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
     const r3 = await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "cron-secret-value" }
+        headers: { "x-patchwire-cron-secret": "cron-secret-value-0123456789" }
       }),
       deps
     );
@@ -211,17 +245,18 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
     const r4 = await handleSpecWatchRequest(
       new Request("https://edge.local/spec-watch", {
         method: "POST",
-        headers: { "x-patchwire-cron-secret": "cron-secret-value" }
+        headers: { "x-patchwire-cron-secret": "cron-secret-value-0123456789" }
       }),
       deps
     );
     expect(r4.status).toBe(200);
-    const body4 = (await r4.json()) as { outcomes: Array<{ status: string }> };
+    const body4 = (await r4.json()) as { outcomes: Array<{ status: string; error?: string }> };
+    expect(body4.outcomes[0]?.error).toBeUndefined();
     expect(body4.outcomes[0]?.status).toBe("not_modified");
     expect(snapshots).toHaveLength(1);
   });
 
-  it("parses HTML changelog entries conservatively with confidence scores", () => {
+  it("parses HTML/Atom changelog entries conservatively and strips unsafe schemes & encoded tags", () => {
     const html = `
       <section>
         <h2>2026-11-18: Deprecation of legacy source tokens</h2>
@@ -234,5 +269,21 @@ describe("Phase 2 Spec Watcher (ETag, Idempotency, Failure Recovery, SSRF, Chang
     expect(entries[0]?.detail.source).toBe("changelog");
     expect(entries[0]?.detail.confidence).toBeLessThan(0.8);
     expect(entries[0]?.detail.changelogUrl).toBe("https://stripe.com/docs/changelog");
+
+    const maliciousAtom = `
+      <feed>
+        <entry>
+          <id>xss-1</id>
+          <title>Breaking &lt;script&gt;alert(1)&lt;/script&gt; update</title>
+          <link href="javascript:alert(1)" />
+          <summary>Removed field</summary>
+        </entry>
+      </feed>
+    `;
+    const sanitized = parseChangelogEntries(maliciousAtom, "https://stripe.com/docs/changelog");
+    expect(sanitized).toHaveLength(1);
+    expect(sanitized[0]?.detail.changelogUrl).toBe("https://stripe.com/docs/changelog");
+    expect(sanitized[0]?.title).not.toContain("<script>");
+    expect(sanitized[0]?.detail.summary).not.toContain("<script>");
   });
 });

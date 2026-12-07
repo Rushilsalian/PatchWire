@@ -7,6 +7,11 @@ import type {
 import { handleSpecWatchRequest, type SpecWatchDeps } from "./handler.js";
 
 const SNAPSHOT_BUCKET = "noesis_patchwire_snapshots";
+const DEFAULT_ALLOWED_VENDOR_HOSTS = [
+  "raw.githubusercontent.com",
+  "github.com",
+  "stripe.com"
+] as const;
 
 interface SupabaseRestVendorRow {
   readonly id: string;
@@ -23,7 +28,8 @@ interface SupabaseRestVendorRow {
 function createSupabaseRestDeps(
   supabaseUrl: string,
   serviceRoleKey: string,
-  cronSecret: string | undefined
+  cronSecret: string,
+  allowedVendorHosts: readonly string[]
 ): SpecWatchDeps {
   const baseUrl = supabaseUrl.replace(/\/+$/, "");
   const authHeaders = {
@@ -34,6 +40,7 @@ function createSupabaseRestDeps(
 
   return {
     cronSecret,
+    allowedVendorHosts,
     async resolveHostIps(hostname: string): Promise<readonly string[]> {
       const [v4, v6] = await Promise.all([
         Deno.resolveDns(hostname, "A").catch(() => [] as string[]),
@@ -165,7 +172,7 @@ function createSupabaseRestDeps(
       }
     },
     async enqueueDiffSpecJob(payload: DiffSpecJobPayload) {
-      const res = await fetch(`${baseUrl}/rest/v1/rpc/pgmq_send`, {
+      const res = await fetch(`${baseUrl}/rest/v1/rpc/noesis_patchwire_pgmq_send`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
@@ -214,13 +221,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const cronSecret = Deno.env.get("PATCHWIRE_CRON_SECRET");
 
-  if (!supabaseUrl || !serviceRoleKey) {
+  if (!supabaseUrl || !serviceRoleKey || !cronSecret || cronSecret.length < 16) {
     return new Response(JSON.stringify({ error: "Server configuration error" }), {
       status: 500,
       headers: { "content-type": "application/json" }
     });
   }
 
-  const deps = createSupabaseRestDeps(supabaseUrl, serviceRoleKey, cronSecret);
+  const rawHosts = Deno.env.get("PATCHWIRE_ALLOWED_VENDOR_HOSTS");
+  const allowedHosts = rawHosts
+    ? rawHosts
+        .split(",")
+        .map((h) => h.trim())
+        .filter((h) => h.length > 0)
+    : [...DEFAULT_ALLOWED_VENDOR_HOSTS];
+
+  const deps = createSupabaseRestDeps(supabaseUrl, serviceRoleKey, cronSecret, allowedHosts);
   return handleSpecWatchRequest(req, deps);
 });

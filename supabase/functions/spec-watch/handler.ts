@@ -7,18 +7,24 @@ import type {
 import { parseChangelogEntries } from "./changelog.js";
 import { safeFetchWithLimits } from "./ssrf.js";
 
-const DEFAULT_MAX_SPEC_BYTES = 50 * 1024 * 1024;
+const DEFAULT_MAX_SPEC_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_CHANGELOG_BYTES = 2 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT_MS = 20_000;
+const ALLOWED_SNAPSHOT_CONTENT_TYPES = new Set([
+  "application/json",
+  "application/yaml",
+  "text/yaml",
+  "text/plain"
+]);
 
 export interface SpecWatchDeps {
-  readonly cronSecret?: string | undefined;
+  readonly cronSecret: string;
   readonly allowedVendorHosts?: readonly string[] | undefined;
   readonly maxSpecBytes?: number | undefined;
   readonly maxChangelogBytes?: number | undefined;
   readonly fetchTimeoutMs?: number | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
-  readonly resolveHostIps?: ((hostname: string) => Promise<readonly string[]>) | undefined;
+  readonly resolveHostIps: (hostname: string) => Promise<readonly string[]>;
   readonly now?: (() => Date) | undefined;
   listDueVendors(now: Date): Promise<readonly VendorRecord[]>;
   getLatestSnapshot(
@@ -58,24 +64,40 @@ export interface VendorPollOutcome {
   readonly error?: string | undefined;
 }
 
-function timingSafeEqualStrings(a: string, b: string): boolean {
-  const aBytes = new TextEncoder().encode(a);
-  const bBytes = new TextEncoder().encode(b);
-  const maxLen = Math.max(aBytes.length, bBytes.length);
-  let diff = aBytes.length ^ bBytes.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+async function sha256Bytes(bytes: Uint8Array): Promise<Uint8Array> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy);
+  return new Uint8Array(digest);
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await sha256Bytes(bytes);
+  return Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Constant-time string comparison by hashing both inputs to fixed 32-byte SHA-256 digests
+ * so comparison work does not depend on input length.
+ */
+async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [aHash, bHash] = await Promise.all([
+    sha256Bytes(enc.encode(a)),
+    sha256Bytes(enc.encode(b))
+  ]);
+  let diff = 0;
+  for (let i = 0; i < 32; i += 1) {
+    diff |= (aHash[i] ?? 0) ^ (bHash[i] ?? 0);
   }
   return diff === 0;
 }
 
-async function sha256Hex(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest("SHA-256", copy);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+function sanitizeSnapshotContentType(rawHeader: string | null): string {
+  const normalized = rawHeader?.split(";")[0]?.trim().toLowerCase() ?? "";
+  return ALLOWED_SNAPSHOT_CONTENT_TYPES.has(normalized) ? normalized : "application/json";
 }
 
 function extractVersionLabel(bytes: Uint8Array): string | null {
@@ -93,8 +115,8 @@ function extractVersionLabel(bytes: Uint8Array): string | null {
 
 /**
  * Core HTTP handler for the `spec-watch` Supabase Edge Function (ADR-005).
- * Polls due vendors conditionally via ETag, stores snapshots idempotently, enqueues `diff_spec`,
- * and records best-effort changelog entries without losing prior state on poll errors.
+ * Fails closed if `cronSecret` is missing, enforces SSRF protections and byte caps,
+ * stores snapshots idempotently, enqueues `diff_spec`, and isolates poll errors.
  */
 export async function handleSpecWatchRequest(
   req: Request,
@@ -107,14 +129,19 @@ export async function handleSpecWatchRequest(
     });
   }
 
-  if (deps.cronSecret && deps.cronSecret.length > 0) {
-    const provided = req.headers.get("x-patchwire-cron-secret") ?? "";
-    if (!timingSafeEqualStrings(provided, deps.cronSecret)) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { "content-type": "application/json" }
-      });
-    }
+  if (!deps.cronSecret || deps.cronSecret.length < 16) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json" }
+    });
+  }
+
+  const provided = req.headers.get("x-patchwire-cron-secret") ?? "";
+  if (!(await timingSafeEqualStrings(provided, deps.cronSecret))) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json" }
+    });
   }
 
   const now = (deps.now ?? (() => new Date()))();
@@ -206,8 +233,7 @@ export async function handleSpecWatchRequest(
         }
 
         const storagePath = `${vendor.slug}/${contentHash}.json`;
-        const contentType =
-          fetched.headers.get("content-type")?.split(";")[0]?.trim() || "application/json";
+        const contentType = sanitizeSnapshotContentType(fetched.headers.get("content-type"));
         await deps.uploadSnapshot(storagePath, fetched.body, contentType);
 
         const inserted = await deps.insertSnapshot({
@@ -263,7 +289,6 @@ export async function handleSpecWatchRequest(
         });
       }
     } catch (err) {
-      // Do NOT advance etag or overwrite existing snapshot state on failure
       const message = err instanceof Error ? err.message : "Unknown poll error";
       outcomes.push({
         vendorSlug: vendor.slug,

@@ -13,7 +13,7 @@
   "scripts": {
     "typecheck": "tsc -b",
     "lint": "eslint .",
-    "test": "vitest run apps packages tests/auth",
+    "test": "vitest run apps packages tests/auth tests/spec-watcher",
     "test:db": "vitest run tests/rls",
     "test:all": "vitest run",
     "build": "tsc -b"

@@ -11,14 +11,16 @@ const MAX_CHANGELOG_CHARS = 1_500_000;
 const DEFAULT_MAX_ENTRIES = 25;
 
 function stripTags(raw: string): string {
-  return raw
+  const decoded = raw
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/<[^>]{0,400}>/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;/g, "'");
+  return decoded
+    .replace(/<[^>]{0,400}>/g, " ")
+    .replace(/[<>]/g, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -31,6 +33,39 @@ function extractTag(block: string, tagName: string): string | null {
   }
   const cleaned = stripTags(match[1]);
   return cleaned.length > 0 ? cleaned : null;
+}
+
+function sanitizeSafeChangelogUrl(candidate: string | null, fallbackUrl: string): string {
+  const safeFallback = (() => {
+    try {
+      const parsedFallback = new URL(fallbackUrl);
+      return parsedFallback.protocol === "https:" ? parsedFallback.toString() : "https://stripe.com/docs/changelog";
+    } catch {
+      return "https://stripe.com/docs/changelog";
+    }
+  })();
+
+  if (!candidate) {
+    return safeFallback;
+  }
+
+  const trimmed = candidate.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    return safeFallback;
+  }
+
+  try {
+    const resolved = new URL(trimmed, safeFallback);
+    if (resolved.protocol !== "https:") {
+      return safeFallback;
+    }
+    if (resolved.username !== "" || resolved.password !== "") {
+      return safeFallback;
+    }
+    return resolved.toString();
+  } catch {
+    return safeFallback;
+  }
 }
 
 function extractAtomLink(block: string): string | null {
@@ -63,7 +98,7 @@ function buildStableEntryId(rawId: string, title: string): string {
 
 /**
  * Best-effort parser extracting changelog entries from Atom/RSS feeds or HTML/Markdown pages.
- * Untrusted text is treated strictly as data with bounded length and conservative confidence scores.
+ * Untrusted text is stripped of HTML/encoded tags and all links are constrained to HTTPS URLs.
  */
 export function parseChangelogEntries(
   rawBody: string,
@@ -86,7 +121,7 @@ export function parseChangelogEntries(
       continue;
     }
     const idRaw = extractTag(block, "id") ?? extractTag(block, "guid") ?? title;
-    const link = extractAtomLink(block) ?? changelogUrl;
+    const link = sanitizeSafeChangelogUrl(extractAtomLink(block), changelogUrl);
     const publishedAt =
       extractTag(block, "updated") ??
       extractTag(block, "published") ??
@@ -130,7 +165,7 @@ export function parseChangelogEntries(
     return results;
   }
 
-  // Fallback: extract HTML heading + paragraph sections (e.g. Stripe changelog page blocks)
+  const safeFallbackUrl = sanitizeSafeChangelogUrl(null, changelogUrl);
   const headingMatches = [
     ...bounded.matchAll(/<h([23])(?:\s[^>]*)?>([\s\S]{1,500}?)<\/h\1>([\s\S]{0,1200})/gi)
   ];
@@ -159,7 +194,7 @@ export function parseChangelogEntries(
         reason: "changelog_entry",
         summary: `${title}${trailing ? ` — ${trailing}` : ""}`.slice(0, 400),
         confidence,
-        changelogUrl,
+        changelogUrl: safeFallbackUrl,
         entryId
       }
     });

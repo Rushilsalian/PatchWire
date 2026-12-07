@@ -18,6 +18,7 @@ import { type PoolLike, withOrgTx } from "../db/tx.js";
 export interface ListVendorChangesFilter {
   readonly kind?: ChangeKind | undefined;
   readonly since?: Date | undefined;
+  readonly limit?: number | undefined;
 }
 
 export interface VendorStore {
@@ -170,11 +171,15 @@ export class PgVendorStore implements VendorStore {
         clauses.push(`detected_at >= $${params.length}`);
       }
 
+      const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
+      params.push(limit);
+
       const res = await client.query<PgChangeRow>(
         `SELECT id, vendor_id, from_snapshot_id, to_snapshot_id, kind, method, path, operation_id, detail, detected_at
            FROM noesis_patchwire_changes
           WHERE ${clauses.join(" AND ")}
-          ORDER BY detected_at DESC, id DESC`,
+          ORDER BY detected_at DESC, id DESC
+          LIMIT $${params.length}`,
         params
       );
 
@@ -241,6 +246,7 @@ export class InMemoryVendorStore implements VendorStore {
   ): Promise<readonly VendorChangeRecord[]> {
     void _ctx;
     const sinceMs = filter.since?.getTime();
+    const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500);
     return this.changes
       .filter((c) => {
         if (c.vendorId !== vendorId) return false;
@@ -248,7 +254,8 @@ export class InMemoryVendorStore implements VendorStore {
         if (sinceMs !== undefined && new Date(c.detectedAt).getTime() < sinceMs) return false;
         return true;
       })
-      .sort((a, b) => b.detectedAt.localeCompare(a.detectedAt));
+      .sort((a, b) => b.detectedAt.localeCompare(a.detectedAt))
+      .slice(0, limit);
   }
 }
 
@@ -260,7 +267,8 @@ const changesQuerySchema = z.object({
     .refine((val) => !Number.isNaN(Date.parse(val)), {
       message: "Invalid ISO timestamp for 'since'"
     })
-    .optional()
+    .optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional()
 });
 
 const slugParamSchema = z.object({
@@ -328,7 +336,8 @@ export function createVendorsRouter(deps: VendorsRouterDeps): Router {
         ...(queryParsed.data.kind !== undefined ? { kind: queryParsed.data.kind } : {}),
         ...(queryParsed.data.since !== undefined
           ? { since: new Date(queryParsed.data.since) }
-          : {})
+          : {}),
+        ...(queryParsed.data.limit !== undefined ? { limit: queryParsed.data.limit } : {})
       };
       const changes = await deps.vendorStore.listVendorChanges(auth.context, vendor.id, filter);
       const body: VendorChangesResponse = { vendor, changes };
