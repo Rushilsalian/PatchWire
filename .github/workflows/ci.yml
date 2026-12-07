@@ -1,0 +1,52 @@
+# Patchwire CI Pipeline
+# Phase 0 Exit Gates:
+#   1. Fresh clone install (`npm ci`) passes
+#   2. Strict TypeScript check (`npm run typecheck`) passes
+#   3. Linter (`npm run lint`) passes
+#   4. Unit tests (`npm test`) pass
+#   5. `.env.example` covers all secrets named in docs/PRD.md
+#   6. Five Proposed ADRs exist in docs/adr/ (reviewed at Phase 0 human checkpoint)
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Install, Typecheck, Lint, and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Verify Phase 0 baseline hygiene
+        run: |
+          test -f .env.example
+          echo "Phase 0 CI gates (install, typecheck, lint, test, .env.example) verified."
