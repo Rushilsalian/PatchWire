@@ -35,8 +35,8 @@ Adopt the following additions for the Node/TypeScript workspace (`apps/api`, `ap
   - `@readme/openapi-parser` is the actively maintained successor to `@apidevtools/swagger-parser` and handles OpenAPI 3.0/3.1 `$ref` resolution and validation.
 - **`oasdiff` (Go CLI binary):**
   - Very mature OpenAPI breaking-change rule catalog (~300+ checks) and fast Go execution.
-  - However, requires shipping/pinning a platform-specific Go binary in Docker images and developer workstations (Windows/macOS/Linux), plus parsing CLI JSON output into Patchwire's domain types.
-  - **Interaction with ADR-005:** Because ADR-005 recommends running OpenAPI diffing in the Node.js worker container (`apps/worker`) rather than Deno Edge Functions, wrapping `oasdiff` as a subprocess later remains a straightforward fallback if the custom TypeScript comparator misses edge-case schema rules.
+  - However, requires shipping/pinning a platform-specific Go binary in worker deployment builds and developer workstations (Windows/macOS/Linux), plus parsing CLI JSON output into Patchwire's domain types.
+  - **Interaction with ADR-005:** Because ADR-005 recommends running OpenAPI diffing in the Node.js worker (`apps/worker`) rather than Deno Edge Functions, wrapping `oasdiff` as a subprocess later remains a straightforward fallback if the custom TypeScript comparator misses edge-case schema rules.
 
 ### 2. JWT Library: `jose` vs `jsonwebtoken`
 - `jose` supports EdDSA (`Ed25519`) cleanly via WebCrypto/Node `crypto`, has zero external dependencies, ships first-class TypeScript types, and works identically in Node.js and Edge runtimes. `jsonwebtoken` is CommonJS-first and less ergonomic for EdDSA.

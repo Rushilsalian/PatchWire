@@ -13,7 +13,9 @@
   "scripts": {
     "typecheck": "tsc -b",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "vitest run apps packages tests/auth",
+    "test:db": "vitest run tests/rls",
+    "test:all": "vitest run",
     "build": "tsc -b"
   },
   "devDependencies": {

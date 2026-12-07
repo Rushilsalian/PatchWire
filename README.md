@@ -31,7 +31,7 @@ prompts/               # Antigravity multi-agent phase prompts
 
 - **Node.js:** `24+`
 - **npm:** Workspace-capable npm bundled with Node 24+
-- **Docker:** Required to run the local Supabase stack (Postgres, `pgmq`, `pgvector`, Edge Functions)
+- **Hosted Supabase Project:** A dev/test Supabase Postgres project (with `citext`, `vector`, `pg_cron`, `pg_net`, `pgmq`) — no local Docker required
 
 ## Quickstart
 
@@ -40,21 +40,23 @@ prompts/               # Antigravity multi-agent phase prompts
    npm ci
    ```
 2. **Configure environment variables:**
-   Copy `.env.example` to `.env` and populate your local values (never commit `.env` or real secrets).
-3. **Start local Supabase:**
+   Copy `.env.example` to `.env` and populate your values (never commit `.env` or real secrets), including `DATABASE_URL`, `TEST_DATABASE_URL`, and `SUPABASE_URL` pointing to your hosted Supabase dev/test project.
+3. **Push migrations to your hosted Supabase dev/test database (Docker-free):**
    - macOS / Linux:
      ```bash
-     ./scripts/dev-supabase.sh
+     SUPABASE_DB_URL="$TEST_DATABASE_URL" ./scripts/dev-supabase.sh
      ```
    - Windows (PowerShell):
      ```powershell
-     ./scripts/dev-supabase.ps1
+     $env:SUPABASE_DB_URL=$env:TEST_DATABASE_URL; ./scripts/dev-supabase.ps1
      ```
-4. **Verify workspace health:**
+4. **Verify workspace health & tests:**
    ```bash
    npm run typecheck
    npm run lint
    npm test
+   # With TEST_DATABASE_URL set to a migrated hosted Supabase dev/test DB:
+   npm run test:db
    ```
 
 ## Antigravity Multi-Agent Workflow

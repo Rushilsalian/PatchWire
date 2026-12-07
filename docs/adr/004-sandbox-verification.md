@@ -37,10 +37,10 @@ Implement a strict **two-step sandbox verification pipeline** isolated from the 
 - **No customer/app code execution:** Because lifecycle scripts are disabled and lockfiles pin exact tarball integrity hashes (`integrity` SRI), no repository-controlled code runs while registry egress is reachable.
 
 ### Step 2: Compile & Test Verification (Zero Network Egress)
-- **100% Network Egress Disabled:** Tear down proxy access and drop all outbound network interfaces/routes (`--network=none` or an isolated Linux network namespace with no default route and `nftables`/`iptables` `DROP` on all egress, including DNS).
+- **100% Network Egress Disabled:** Tear down proxy access and drop all outbound network interfaces/routes (an isolated Linux network namespace via `unshare --net` / `ip netns` with no default route, or Firecracker `nftables`/`iptables` `DROP` on all egress, including DNS—no Docker engine required).
 - **Hardened Filesystem & Runtime:**
-  - Read-only root filesystem (`--read-only`) except bounded writable `/tmp` and the repository workdir.
-  - Non-root unprivileged UID, `--cap-drop=ALL`, `no-new-privileges`.
+  - Read-only root filesystem (via Firecracker VM rootfs or `bwrap`/`mount` bind overlays) except bounded writable `/tmp` and the repository workdir.
+  - Non-root unprivileged UID, dropped Linux capabilities, `no-new-privileges`.
   - Hard resource limits: bounded CPU/memory (e.g., 2 vCPU, 2–4 GB RAM), PID limit (fork-bomb guard), and wall-clock timeout (e.g., 180s total to fit within NFR2's 5-minute p95 target).
 - **Verification Execution:** Run TypeScript typechecking (`npx tsc --noEmit` or the repo's configured `typecheck` script) and the repo's unit test suite (e.g., `CI=true npm test -- --run` / non-watch mode).
 - **Sanitized Output & Immediate Teardown:** Record structured pass/fail metrics (`tscPassed`, `testsPassed`, `exitCode`, `durationMs`) and bounded error diagnostics (redacted; never persisting full customer source files in logs). Destroy the ephemeral sandbox and scratch disk immediately upon completion.
@@ -64,5 +64,5 @@ Implement a strict **two-step sandbox verification pipeline** isolated from the 
 
 The two-step pipeline is encapsulated behind a single `SandboxVerifier` interface in `apps/worker` (`prepareWorkspace` -> `installDependencies` -> `runVerification` -> `destroy`).
 
-- Swapping the underlying isolation primitive (e.g., Fly Machines network namespaces, Docker `--network=none`, gVisor, or AWS Firecracker) or changing the Step 1 registry proxy (Verdaccio vs Envoy/Squid allowlist) affects only the sandbox runner implementation.
+- Swapping the underlying isolation primitive (e.g., Fly Firecracker microVMs, Linux `unshare`/`ip netns` + `bubblewrap`, or gVisor) or changing the Step 1 registry proxy (Verdaccio vs Envoy/Squid allowlist) affects only the sandbox runner implementation (zero Docker dependency).
 - Estimated effort to swap sandbox backends or extend Step 2 (e.g., adding offline `prisma generate` support behind a future ADR): **1–3 engineering days**, with no changes to the Patch Engine, `pgmq` job schema, or GitHub PR creation flow.

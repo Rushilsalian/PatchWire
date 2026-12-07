@@ -20,7 +20,7 @@ AGENTS
   1. Vendor usage detection per repo writing noesis_patchwire_repo_vendors with detected_via (sdk_import, api_host, env_var, manual) and sdk_package.
   2. Call-site location for a given change: map the change's operation_id, path, and method to SDK method calls and raw HTTP calls (fetch, axios, got, SDK client methods, wrapper functions one level deep). Output a stable JSON schema for noesis_patchwire_scans.call_sites: file, line, column, symbol, matched_by, confidence, snippet range. Define and document the schema in packages/shared (via the Architect).
   3. Be conservative: a false call site means a false-positive PR (target under 10%). Prefer reporting "uncertain" with a flag over guessing.
-- Sandbox/DevOps Engineer (owns apps/worker queue plumbing and Dockerfile):
+- Sandbox/DevOps Engineer (owns apps/worker queue plumbing and Fly buildpack/worker config, no Docker):
   1. Worker that consumes scan_repo jobs from pgmq with visibility timeout, bounded retries, a dead-letter path, and idempotency on (repo, change). It connects as noesis_worker, scopes every query by org_id, and writes an audit row per cross-org job.
   2. Shallow clone using the per-job token, into a temp dir that is always cleaned up. Mark scans running/done/failed in noesis_patchwire_scans. On done, enqueue generate_fix only if call sites exist.
   3. GET /v1/scans/:id support (viewer role).

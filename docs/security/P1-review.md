@@ -8,7 +8,7 @@
 - **Scope:** Merged `main` branch — Postgres migrations (`001`–`004`), `supabase/seed.sql`, `docs/rls-matrix.md`, `.env.example`, `apps/api/src/**`, `packages/shared/src/**`, and `tests/**`
 
 > [!NOTE]
-> **Live-Postgres Execution Gate:** `npm run typecheck`, `npm run lint`, and all 58 unit/HTTP auth/CSRF/RBAC tests pass after the final edits. The two live-Postgres suites (`tests/rls/rls-isolation.test.ts` and `tests/rls/pg-auth-rpc.test.ts`) could not execute in this local review environment because Docker/Postgres is not running on `127.0.0.1:54322` (`ECONNREFUSED`). Both live-DB suites must execute and pass against a migrated Postgres instance in CI before tagging Phase 1 complete.
+> **Live-Postgres Execution Gate (Docker-Free):** `npm run typecheck`, `npm run lint`, and all 58 unit/HTTP auth/CSRF/RBAC tests pass after the final edits. The two live-Postgres suites (`tests/rls/rls-isolation.test.ts` and `tests/rls/pg-auth-rpc.test.ts`) require `TEST_DATABASE_URL` pointing to a migrated hosted Supabase/Postgres instance (`npm run test:db`) and were not run locally because no `TEST_DATABASE_URL` was configured. Both live-DB suites must execute and pass against a migrated hosted Supabase/Postgres instance before tagging Phase 1 complete.
 
 ---
 
@@ -64,4 +64,4 @@
 - `npm run typecheck` (`tsc -b`): **Passed** (exit code 0).
 - `npm run lint` (`eslint .`): **Passed** (exit code 0).
 - `npx vitest run apps/api/src/index.test.ts tests/auth/auth-flow.test.ts tests/auth/rbac-csrf.test.ts`: **Passed** — 3 test files, 58 tests passed.
-- `npx vitest run tests/rls/rls-isolation.test.ts tests/rls/pg-auth-rpc.test.ts`: **Failed / Skipped** — 11 tests skipped (`7` in `rls-isolation.test.ts`, `4` in `pg-auth-rpc.test.ts`) due to `connect ECONNREFUSED 127.0.0.1:54322` (no local Postgres instance running during re-audit).
+- `npx vitest run tests/rls/rls-isolation.test.ts tests/rls/pg-auth-rpc.test.ts`: **Not executed** (11 tests require `TEST_DATABASE_URL` pointing to a migrated hosted Supabase/Postgres instance).

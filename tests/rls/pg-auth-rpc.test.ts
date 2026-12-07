@@ -5,8 +5,7 @@ import { hashOtpCode } from "../../apps/api/src/auth/otp.js";
 import { PgAuthStore } from "../../apps/api/src/auth/pg-store.js";
 import type { PoolClientLike, PoolLike } from "../../apps/api/src/db/tx.js";
 
-const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:54322/postgres";
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 function asNoesisAppPool(pool: Pool): PoolLike {
   return {
@@ -60,9 +59,15 @@ describe("Phase 1 Postgres Auth RPCs (PgAuthStore) & Composite Tenant FKs", () =
   const createdVendorIds: string[] = [];
 
   beforeAll(async () => {
+    if (!TEST_DATABASE_URL) {
+      throw new Error(
+        "TEST_DATABASE_URL must be set to a migrated hosted Supabase/Postgres instance. Refusing to skip."
+      );
+    }
+
     pool = new Pool({
       connectionString: TEST_DATABASE_URL,
-      connectionTimeoutMillis: 3000
+      connectionTimeoutMillis: 5000
     });
 
     try {

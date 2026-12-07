@@ -2,8 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Pool, type PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:54322/postgres";
+const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 
 const ALL_PRODUCT_TABLES = [
   "noesis_patchwire_users",
@@ -143,9 +142,15 @@ describe("Phase 1 RLS & Role Isolation", () => {
   }
 
   beforeAll(async () => {
+    if (!TEST_DATABASE_URL) {
+      throw new Error(
+        "TEST_DATABASE_URL must be set to a migrated hosted Supabase/Postgres instance. Refusing to skip."
+      );
+    }
+
     pool = new Pool({
       connectionString: TEST_DATABASE_URL,
-      connectionTimeoutMillis: 3000
+      connectionTimeoutMillis: 5000
     });
 
     try {

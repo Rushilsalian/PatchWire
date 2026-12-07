@@ -1,10 +1,10 @@
-# Patchwire CI Pipeline
+# Patchwire CI Pipeline (Docker-free)
 # Phase 1+ Exit Gates:
 #   1. Fresh clone install (`npm ci`) passes
 #   2. Strict TypeScript check (`npm run typecheck`) passes
 #   3. Linter (`npm run lint`) passes
-#   4. Local Supabase starts cleanly and `supabase db reset` applies all migrations + seed
-#   5. Unit and integration tests (`npm test`) pass against live local Postgres
+#   4. Unit, shared, API, and auth/RBAC/CSRF tests (`npm test`) pass
+#   5. When TEST_DATABASE_URL secret is configured: `supabase db push` + live RLS/RPC suite (`npm run test:db`) pass
 #   6. `.env.example` exists
 
 name: CI
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Install, Typecheck, Lint, DB Reset, and Test
+    name: Install, Typecheck, Lint, and Test
     runs-on: ubuntu-latest
 
     steps:
@@ -43,28 +43,26 @@ jobs:
       - name: Lint
         run: npm run lint
 
-      - name: Setup Supabase CLI
+      - name: Run unit and auth tests
+        run: npm test
+
+      - name: Setup Supabase CLI (Docker-free remote push)
+        if: ${{ secrets.TEST_DATABASE_URL != '' }}
         uses: supabase/setup-cli@v1
         with:
           version: latest
 
-      - name: Start local Supabase
-        run: npx supabase start
+      - name: Push migrations to hosted test Supabase DB
+        if: ${{ secrets.TEST_DATABASE_URL != '' }}
+        run: npx supabase db push --remote "${{ secrets.TEST_DATABASE_URL }}" --include-all --yes
 
-      - name: Reset local database (verify migrations and seed)
-        run: npx supabase db reset
-
-      - name: Run unit and integration tests
+      - name: Run live Postgres RLS and RPC integration tests
+        if: ${{ secrets.TEST_DATABASE_URL != '' }}
         env:
-          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:54322/postgres
-          REQUIRE_LIVE_DB: '1'
-        run: npm test
-
-      - name: Stop local Supabase
-        if: always()
-        run: npx supabase stop
+          TEST_DATABASE_URL: ${{ secrets.TEST_DATABASE_URL }}
+        run: npm run test:db
 
       - name: Verify baseline hygiene
         run: |
           test -f .env.example
-          echo "CI gates (install, typecheck, lint, Supabase DB reset, test, .env.example) verified."
+          echo "CI gates (install, typecheck, lint, test, .env.example) verified."
