@@ -10,6 +10,16 @@
     "build": "tsc -b"
   },
   "dependencies": {
-    "@patchwire/shared": "*"
+    "@patchwire/shared": "*",
+    "express": "^5.3.0",
+    "jose": "^6.3.0",
+    "nodemailer": "^10.6.4",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1"
   }
 }
